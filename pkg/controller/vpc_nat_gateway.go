@@ -1453,30 +1453,17 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 		additionalNetworks = gw.Annotations[nadv1.NetworkAttachmentAnnot]
 	}
 
-	gwAnnotations := gw.Spec.Annotations
-	if c.config.EnableNatGwPtp {
-		if _, inSpec := gw.Spec.Annotations[util.VpcNatGatewayExternalAttachmentModeAnnotation]; !inSpec {
-			if oldSts == nil || util.IsNatGwRoutedVethMode(oldSts.Spec.Template.Annotations) {
-				nadType, err := c.getExternalNadPrimaryType(externalNadNamespace, externalNadName)
-				if err != nil {
-					klog.Errorf("failed to inspect external net-attach-def %s/%s for NAT gateway %s: %v", externalNadNamespace, externalNadName, gw.Name, err)
-					return nil, err
-				}
-				if nadType == "ptp" {
-					copied := make(map[string]string, len(gw.Spec.Annotations)+1)
-					for k, v := range gw.Spec.Annotations {
-						copied[k] = v
-					}
-					copied[util.VpcNatGatewayExternalAttachmentModeAnnotation] = util.NatGwExternalAttachmentModeRoutedVeth
-					gwAnnotations = copied
-				}
-			}
-		}
+	// The external attachment mode follows the external subnet NAD type: ptp means routed-veth, anything else macvlan.
+	nadType, err := c.getExternalNadPrimaryType(externalNadNamespace, externalNadName)
+	if err != nil {
+		klog.Errorf("failed to inspect external net-attach-def %s/%s for NAT gateway %s: %v", externalNadNamespace, externalNadName, gw.Name, err)
+		return nil, err
 	}
+	isRoutedVeth := nadType == "ptp"
 
 	// Generate StatefulSet Pod template annotations.
 	// User-defined annotations (gw.Spec.Annotations) are used as base, system annotations are set on top.
-	templateAnnotations, err := util.GenNatGwPodAnnotations(gwAnnotations, gw, externalNadNamespace, externalNadName, eth0SubnetProvider, additionalNetworks)
+	templateAnnotations, err := util.GenNatGwPodAnnotations(isRoutedVeth, gw.Spec.Annotations, gw, externalNadNamespace, externalNadName, eth0SubnetProvider, additionalNetworks)
 	if err != nil {
 		klog.Errorf("vpc nat gateway annotation generation failed: %s", err.Error())
 		return nil, err
@@ -1565,14 +1552,8 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 		return nil, err
 	}
 
-	isRoutedVeth := util.IsNatGwRoutedVethMode(templateAnnotations)
 	var net1V4Gateway, net1V6Gateway string
-	if isRoutedVeth {
-		if err = c.validateRoutedVethExternalNad(externalNadNamespace, externalNadName); err != nil {
-			klog.Errorf("invalid external net-attach-def %s/%s for routed-veth NAT gateway %s: %v", externalNadNamespace, externalNadName, gw.Name, err)
-			return nil, err
-		}
-	} else {
+	if !isRoutedVeth {
 		// Set the default routes to the external network
 		net1Subnet, err := c.subnetsLister.Get(util.GetNatGwExternalNetwork(gw.Spec.ExternalSubnets))
 		if err != nil {
@@ -1767,17 +1748,6 @@ func (c *Controller) getExternalNadPrimaryType(nadNamespace, nadName string) (st
 		return "", fmt.Errorf("failed to parse external net-attach-def %s/%s config: %w", nadNamespace, nadName, err)
 	}
 	return cniType, nil
-}
-
-func (c *Controller) validateRoutedVethExternalNad(nadNamespace, nadName string) error {
-	cniType, err := c.getExternalNadPrimaryType(nadNamespace, nadName)
-	if err != nil {
-		return err
-	}
-	if cniType != "ptp" {
-		return fmt.Errorf("routed-veth mode requires external net-attach-def %s/%s to use CNI type %q, got %q", nadNamespace, nadName, "ptp", cniType)
-	}
-	return nil
 }
 
 func parseNadPrimaryType(config string) (string, error) {

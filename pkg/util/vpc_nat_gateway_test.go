@@ -429,7 +429,7 @@ func TestGenNatGwPodAnnotations(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			result, err := GenNatGwPodAnnotations(nil, &tc.gw, tc.externalNadNamespace, tc.externalNadName, tc.provider, tc.additionalNetworks)
+			result, err := GenNatGwPodAnnotations(false, nil, &tc.gw, tc.externalNadNamespace, tc.externalNadName, tc.provider, tc.additionalNetworks)
 			if (err != nil) != tc.expectError {
 				t.Errorf("expected error: %v, but got: %v", tc.expectError, err)
 			}
@@ -454,7 +454,7 @@ func TestGenNatGwPodAnnotationsRoutedVeth(t *testing.T) {
 		},
 	}
 
-	result, err := GenNatGwPodAnnotations(gw.Spec.Annotations, &gw, "kube-system", "natgw-ptp-wz252", OvnProvider, "")
+	result, err := GenNatGwPodAnnotations(true, gw.Spec.Annotations, &gw, "kube-system", "natgw-ptp-wz252", OvnProvider, "")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -496,7 +496,7 @@ func TestGenNatGwPodAnnotationsRoutedVeth(t *testing.T) {
 			Replicas: 2,
 		},
 	}
-	multiRes, err := GenNatGwPodAnnotations(nil, &gwMulti, "kube-system", "ext-subnet", OvnProvider, "")
+	multiRes, err := GenNatGwPodAnnotations(true, nil, &gwMulti, "kube-system", "ext-subnet", OvnProvider, "")
 	if err != nil {
 		t.Fatalf("unexpected error for multi-replica annotations: %v", err)
 	}

@@ -294,8 +294,9 @@ func BuildNatGwMultusNetworks(transportNetwork, additionalNetworks, apiNadNamesp
 // GenNatGwPodAnnotations generates StatefulSet Pod template annotations for a NAT gateway.
 // userAnnotations contains user-defined annotations from gw.Spec.Annotations. System annotations
 // are set on top of it, overwriting any conflicts. additionalNetworks is optional, used when
-// users specify extra NADs in gw.Annotations.
-func GenNatGwPodAnnotations(userAnnotations map[string]string, gw *kubeovnv1.VpcNatGateway, externalNadNamespace, externalNadName, provider, additionalNetworks string) (map[string]string, error) {
+// users specify extra NADs in gw.Annotations. routedVeth is derived from the external NAD type
+// and is authoritative: any user-supplied attachment mode annotation is overwritten.
+func GenNatGwPodAnnotations(routedVeth bool, userAnnotations map[string]string, gw *kubeovnv1.VpcNatGateway, externalNadNamespace, externalNadName, provider, additionalNetworks string) (map[string]string, error) {
 	p := provider
 	if p == "" {
 		p = OvnProvider
@@ -307,18 +308,13 @@ func GenNatGwPodAnnotations(userAnnotations map[string]string, gw *kubeovnv1.Vpc
 		result[k] = v
 	}
 
-	// Inherit routed-veth annotations from gw.Annotations if not already set in gw.Spec.Annotations
-	for _, key := range []string{
-		VpcNatGatewayExternalAttachmentModeAnnotation,
-	} {
-		if _, exists := result[key]; !exists && gw.Annotations != nil {
-			if val, ok := gw.Annotations[key]; ok {
-				result[key] = val
-			}
-		}
+	if routedVeth {
+		result[VpcNatGatewayExternalAttachmentModeAnnotation] = NatGwExternalAttachmentModeRoutedVeth
+	} else {
+		delete(result, VpcNatGatewayExternalAttachmentModeAnnotation)
 	}
 
-	if IsNatGwRoutedVethMode(result) {
+	if routedVeth {
 		externalNet := fmt.Sprintf("%s/%s", externalNadNamespace, externalNadName)
 		attachedNetworks, err := BuildNatGwMultusNetworks(externalNet, additionalNetworks, "", "")
 		if err != nil {
