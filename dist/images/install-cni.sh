@@ -39,4 +39,7 @@ yes | cp -f $PORTMAP_BIN_SRC $PORTMAP_BIN_DST || exit_with_error "Failed to copy
 yes | cp -f $CNI_BIN_SRC $CNI_BIN_DST || exit_with_error "Failed to copy $CNI_BIN_SRC to $CNI_BIN_DST"
 yes | cp -f $MACVLAN_BIN_SRC $MACVLAN_BIN_DST || exit_with_error "Failed to copy $MACVLAN_BIN_SRC to $MACVLAN_BIN_DST"
 
+# Replace atomically: the runtime may invoke the existing ptp during an upgrade.
+install -m 0755 /ptp /opt/cni/bin/.ptp.new && mv -f /opt/cni/bin/.ptp.new /opt/cni/bin/ptp || exit_with_error "Failed to install ptp"
+
 ./kube-ovn-daemon --install-cni-config $@ || exit_with_error "Failed to install cni config"

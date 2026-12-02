@@ -26,6 +26,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certifi
     apt-get purge -y --auto-remove curl && \
     rm -rf /var/lib/apt/lists/*
 
+# Build only the Qiniu ptp variant with optional IPAM; leave the base CNI bundle unchanged.
+FROM --platform=$BUILDPLATFORM golang:1.26.2 AS qiniu-ptp
+ARG ARCH=amd64
+ADD https://github.com/zbb88888/plugins.git#1037869428c35fb7beafe7b66295fbd93b412c73 /src/plugins
+WORKDIR /src/plugins
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=$ARCH go build -mod=vendor -trimpath -o /ptp ./plugins/main/ptp
+
 FROM ubuntu:24.04 AS eip-bpf
 RUN apt-get update && apt-get install -y --no-install-recommends clang libbpf-dev linux-libc-dev make && \
     rm -rf /var/lib/apt/lists/*
@@ -59,6 +66,7 @@ COPY grace_stop_ovn_controller /usr/share/ovn/scripts/grace_stop_ovn_controller
 
 COPY --from=setcap /kube-ovn /kube-ovn
 COPY --from=qiniu /usr/bin/gobgp /usr/bin/gobgp
+COPY --from=qiniu-ptp /ptp /ptp
 COPY --from=eip-bpf /src/bpf/tc_eip.o /etc/kube-ovn/tc_eip.o
 RUN /kube-ovn/iptables-wrapper-installer.sh --no-sanity-check
 
