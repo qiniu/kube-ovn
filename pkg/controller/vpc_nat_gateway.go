@@ -1453,9 +1453,30 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 		additionalNetworks = gw.Annotations[nadv1.NetworkAttachmentAnnot]
 	}
 
+	gwAnnotations := gw.Spec.Annotations
+	if c.config.EnableNatGwPtp {
+		if _, inSpec := gw.Spec.Annotations[util.VpcNatGatewayExternalAttachmentModeAnnotation]; !inSpec {
+			if oldSts == nil || util.IsNatGwRoutedVethMode(oldSts.Spec.Template.Annotations) {
+				nadType, err := c.getExternalNadPrimaryType(externalNadNamespace, externalNadName)
+				if err != nil {
+					klog.Errorf("failed to inspect external net-attach-def %s/%s for NAT gateway %s: %v", externalNadNamespace, externalNadName, gw.Name, err)
+					return nil, err
+				}
+				if nadType == "ptp" {
+					copied := make(map[string]string, len(gw.Spec.Annotations)+1)
+					for k, v := range gw.Spec.Annotations {
+						copied[k] = v
+					}
+					copied[util.VpcNatGatewayExternalAttachmentModeAnnotation] = util.NatGwExternalAttachmentModeRoutedVeth
+					gwAnnotations = copied
+				}
+			}
+		}
+	}
+
 	// Generate StatefulSet Pod template annotations.
 	// User-defined annotations (gw.Spec.Annotations) are used as base, system annotations are set on top.
-	templateAnnotations, err := util.GenNatGwPodAnnotations(gw.Spec.Annotations, gw, externalNadNamespace, externalNadName, eth0SubnetProvider, additionalNetworks)
+	templateAnnotations, err := util.GenNatGwPodAnnotations(gwAnnotations, gw, externalNadNamespace, externalNadName, eth0SubnetProvider, additionalNetworks)
 	if err != nil {
 		klog.Errorf("vpc nat gateway annotation generation failed: %s", err.Error())
 		return nil, err
@@ -1546,7 +1567,12 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 
 	isRoutedVeth := util.IsNatGwRoutedVethMode(templateAnnotations)
 	var net1V4Gateway, net1V6Gateway string
-	if !isRoutedVeth {
+	if isRoutedVeth {
+		if err = c.validateRoutedVethExternalNad(externalNadNamespace, externalNadName); err != nil {
+			klog.Errorf("invalid external net-attach-def %s/%s for routed-veth NAT gateway %s: %v", externalNadNamespace, externalNadName, gw.Name, err)
+			return nil, err
+		}
+	} else {
 		// Set the default routes to the external network
 		net1Subnet, err := c.subnetsLister.Get(util.GetNatGwExternalNetwork(gw.Spec.ExternalSubnets))
 		if err != nil {
@@ -1729,6 +1755,48 @@ func (c *Controller) getExternalSubnetNad(gw *kubeovnv1.VpcNatGateway) (string, 
 	klog.Warningf("subnet %s provider %q cannot be parsed to NAD info, using default NAD %s/%s",
 		externalSubnetName, externalSubnet.Spec.Provider, externalNadNamespace, externalSubnetName)
 	return externalNadNamespace, externalSubnetName, nil
+}
+
+func (c *Controller) getExternalNadPrimaryType(nadNamespace, nadName string) (string, error) {
+	nad, err := c.netAttachLister.NetworkAttachmentDefinitions(nadNamespace).Get(nadName)
+	if err != nil {
+		return "", fmt.Errorf("failed to get external net-attach-def %s/%s: %w", nadNamespace, nadName, err)
+	}
+	cniType, err := parseNadPrimaryType(nad.Spec.Config)
+	if err != nil {
+		return "", fmt.Errorf("failed to parse external net-attach-def %s/%s config: %w", nadNamespace, nadName, err)
+	}
+	return cniType, nil
+}
+
+func (c *Controller) validateRoutedVethExternalNad(nadNamespace, nadName string) error {
+	cniType, err := c.getExternalNadPrimaryType(nadNamespace, nadName)
+	if err != nil {
+		return err
+	}
+	if cniType != "ptp" {
+		return fmt.Errorf("routed-veth mode requires external net-attach-def %s/%s to use CNI type %q, got %q", nadNamespace, nadName, "ptp", cniType)
+	}
+	return nil
+}
+
+func parseNadPrimaryType(config string) (string, error) {
+	var raw struct {
+		Type    string `json:"type"`
+		Plugins []struct {
+			Type string `json:"type"`
+		} `json:"plugins"`
+	}
+	if err := json.Unmarshal([]byte(config), &raw); err != nil {
+		return "", err
+	}
+	if raw.Type != "" {
+		return raw.Type, nil
+	}
+	if len(raw.Plugins) > 0 && raw.Plugins[0].Type != "" {
+		return raw.Plugins[0].Type, nil
+	}
+	return "", errors.New("missing CNI plugin type in net-attach-def config")
 }
 
 func (c *Controller) cleanUpVpcNatGw() error {
