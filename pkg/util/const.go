@@ -41,7 +41,8 @@ const (
 	VpcNatGatewayInitAnnotation             = "ovn.kubernetes.io/vpc_nat_gw_init"
 	VpcNatGatewayContainerRestartAnnotation = "ovn.kubernetes.io/vpc_nat_gw_container_restarted"
 	VpcNatGatewayActivatedAnnotation        = "ovn.kubernetes.io/vpc_nat_gw_activated"
-	// Routed-veth external attachment mode annotations for VPC NAT Gateway
+	// VpcNatGatewayExternalAttachmentModeAnnotation is written by the controller on the NAT gateway Pod
+	// template from the external subnet NAD type; setting it on the VpcNatGateway has no effect.
 	VpcNatGatewayExternalAttachmentModeAnnotation = "ovn.kubernetes.io/vpc_nat_gw_external_attachment_mode"
 	NatGwExternalAttachmentModeRoutedVeth         = "routed-veth"
 	VpcNatGatewayWanDeviceAnnotation              = "ovn.kubernetes.io/vpc_nat_gw_wan_device"
