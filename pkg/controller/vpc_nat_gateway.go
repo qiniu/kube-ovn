@@ -291,10 +291,16 @@ func routedVethAnnotationsChanged(oldAnnots, newAnnots map[string]string) bool {
 	if !util.IsNatGwRoutedVethMode(newAnnots) {
 		return false
 	}
-	// A routed-veth gateway created before net1 IPAM was skipped must be recreated to drop its Pod address.
+	// Whether net1 skips IPAM follows the external NAD: the Pods must be recreated when the marker is
+	// added (drop the Pod address) or removed (allocate one again).
 	allocatedSuffix := fmt.Sprintf(util.AllocatedAnnotationTemplate, "")
 	for key, val := range newAnnots {
 		if strings.HasSuffix(key, allocatedSuffix) && oldAnnots[key] != val {
+			return true
+		}
+	}
+	for key := range oldAnnots {
+		if _, ok := newAnnots[key]; !ok && strings.HasSuffix(key, allocatedSuffix) {
 			return true
 		}
 	}
@@ -674,9 +680,13 @@ func (c *Controller) handleAddOrUpdateVpcNatGw(key string) error {
 		}
 	}
 
-	if err = c.releaseNatGwNoIPAMNet1IPs(gw, newSts); err != nil {
+	pending, err := c.releaseNatGwNoIPAMNet1IPs(gw, newSts)
+	if err != nil {
 		klog.Errorf("failed to release net1 addresses of nat gw %s: %v", key, err)
 		return err
+	}
+	if pending {
+		c.addOrUpdateVpcNatGatewayQueue.AddAfter(key, 3*time.Second)
 	}
 
 	// Share-DNAT VIP state is written by Service reconcile only. Instance replacement is replayed
@@ -1804,18 +1814,19 @@ func parseNadPrimaryType(config string) (string, bool, error) {
 
 // releaseNatGwNoIPAMNet1IPs frees the external subnet addresses an older controller allocated to the
 // net1 of no-IPAM routed-veth gateway Pods; StatefulSet IP retention would otherwise keep them forever.
-func (c *Controller) releaseNatGwNoIPAMNet1IPs(gw *kubeovnv1.VpcNatGateway, sts *v1.StatefulSet) error {
+// An address is kept while a Pod still carries it, and pending is returned so the caller retries.
+func (c *Controller) releaseNatGwNoIPAMNet1IPs(gw *kubeovnv1.VpcNatGateway, sts *v1.StatefulSet) (pending bool, err error) {
 	annotations := sts.Spec.Template.Annotations
 	if !util.IsNatGwRoutedVethMode(annotations) {
-		return nil
+		return false, nil
 	}
 	nadNamespace, nadName, err := c.getExternalSubnetNad(gw)
 	if err != nil {
-		return err
+		return false, err
 	}
 	provider := natGwExternalProvider(nadNamespace, nadName)
 	if annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, provider)] != "true" {
-		return nil
+		return false, nil
 	}
 	subnetName := util.GetNatGwExternalNetwork(gw.Spec.ExternalSubnets)
 	for i := range ptr.Deref(sts.Spec.Replicas, 1) {
@@ -1825,16 +1836,25 @@ func (c *Controller) releaseNatGwNoIPAMNet1IPs(gw *kubeovnv1.VpcNatGateway, sts 
 			if k8serrors.IsNotFound(err) {
 				continue
 			}
-			return err
+			return false, err
+		}
+		pod, err := c.podsLister.Pods(sts.Namespace).Get(podName)
+		if err != nil && !k8serrors.IsNotFound(err) {
+			return false, err
+		}
+		if err == nil && pod.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, provider)] != "" {
+			// a Pod from the old template may still have the address configured on net1
+			pending = true
+			continue
 		}
 		klog.Infof("release external subnet address %s of no-IPAM NAT gateway pod %s/%s", portName, sts.Namespace, podName)
 		if err := c.config.KubeOvnClient.KubeovnV1().IPs().Delete(context.Background(), portName, metav1.DeleteOptions{}); err != nil && !k8serrors.IsNotFound(err) {
-			return fmt.Errorf("failed to delete ip %s: %w", portName, err)
+			return false, fmt.Errorf("failed to delete ip %s: %w", portName, err)
 		}
 		c.ipam.ReleaseAddressByNic(fmt.Sprintf("%s/%s", sts.Namespace, podName), portName, subnetName)
 		c.updateSubnetStatusQueue.Add(subnetName)
 	}
-	return nil
+	return pending, nil
 }
 
 func (c *Controller) cleanUpVpcNatGw() error {

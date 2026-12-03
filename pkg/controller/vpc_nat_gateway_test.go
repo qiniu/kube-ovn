@@ -1311,6 +1311,8 @@ func TestRoutedVethAnnotationsChangedOnNet1Allocation(t *testing.T) {
 	}
 	require.True(t, routedVethAnnotationsChanged(mode, skipped))
 	require.False(t, routedVethAnnotationsChanged(skipped, skipped))
+	// the NAD gained an IPAM delegate: the marker is gone and the Pods must allocate again
+	require.True(t, routedVethAnnotationsChanged(skipped, mode))
 	// macvlan gateways are never rolled because of the allocated annotation
 	allocated := map[string]string{fmt.Sprintf(util.AllocatedAnnotationTemplate, "wan.default"): "true"}
 	require.False(t, routedVethAnnotationsChanged(nil, allocated))
@@ -1340,25 +1342,40 @@ func TestReleaseNatGwNoIPAMNet1IPs(t *testing.T) {
 		fmt.Sprintf(util.AllocatedAnnotationTemplate, "wan.default"): "true",
 	}
 
+	podWith := func(annotations map[string]string) *corev1.Pod {
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "vpc-nat-gw-gw-0", Namespace: "default", Annotations: annotations}}
+	}
+	oldPod := podWith(map[string]string{fmt.Sprintf(util.IPAddressAnnotationTemplate, "wan.default"): "192.168.1.10"})
+
 	tests := []struct {
 		name        string
 		annotations map[string]string
+		pod         *corev1.Pod
 		wantStale   bool
+		wantPending bool
 	}{
 		{name: "no_ipam_routed_veth_releases_net1_ip", annotations: noIPAM, wantStale: false},
+		{name: "recreated_pod_without_net1_ip_releases", annotations: noIPAM, pod: podWith(nil), wantStale: false},
+		{name: "old_pod_still_holding_net1_ip_defers_release", annotations: noIPAM, pod: oldPod, wantStale: true, wantPending: true},
 		{name: "routed_veth_with_ipam_keeps_net1_ip", annotations: routedVeth, wantStale: true},
 		{name: "macvlan_keeps_net1_ip", annotations: map[string]string{fmt.Sprintf(util.AllocatedAnnotationTemplate, "wan.default"): "true"}, wantStale: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+			opts := &FakeControllerOptions{
 				Subnets: []*kubeovnv1.Subnet{wan},
 				IPs:     []*kubeovnv1.IP{staleIP, lanIP},
-			})
+			}
+			if tc.pod != nil {
+				opts.Pods = []*corev1.Pod{tc.pod}
+			}
+			fc, err := newFakeControllerWithOptions(t, opts)
 			require.NoError(t, err)
 			c := fc.fakeController
 
-			require.NoError(t, c.releaseNatGwNoIPAMNet1IPs(gw, newSts(tc.annotations)))
+			pending, err := c.releaseNatGwNoIPAMNet1IPs(gw, newSts(tc.annotations))
+			require.NoError(t, err)
+			require.Equal(t, tc.wantPending, pending)
 
 			_, err = c.config.KubeOvnClient.KubeovnV1().IPs().Get(context.Background(), staleIP.Name, metav1.GetOptions{})
 			require.Equal(t, tc.wantStale, err == nil)
