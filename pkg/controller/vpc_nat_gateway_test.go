@@ -1,12 +1,15 @@
 package controller
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -1178,6 +1181,7 @@ func TestCleanRateAndBurstLimit(t *testing.T) {
 func TestGenNatGwStatefulSetModeFollowsExternalNad(t *testing.T) {
 	const (
 		ptpNadConfig     = `{"cniVersion":"0.3.1","type":"ptp"}`
+		ptpIPAMNadConfig = `{"cniVersion":"0.3.1","type":"ptp","ipam":{"type":"kube-ovn"}}`
 		macvlanNadConfig = `{"cniVersion":"0.3.1","type":"macvlan","master":"bond0.2001"}`
 	)
 	routedVethAnnot := map[string]string{util.VpcNatGatewayExternalAttachmentModeAnnotation: util.NatGwExternalAttachmentModeRoutedVeth}
@@ -1190,6 +1194,7 @@ func TestGenNatGwStatefulSetModeFollowsExternalNad(t *testing.T) {
 		replicas        int32
 		wantRoutedVeth  bool
 		wantReplicas    int32
+		wantNet1IPAM    bool
 	}{
 		{name: "ptp_nad_is_routed_veth", nadConfig: ptpNadConfig, wantRoutedVeth: true, wantReplicas: 1},
 		{name: "macvlan_nad_is_macvlan", nadConfig: macvlanNadConfig, wantRoutedVeth: false, wantReplicas: 1},
@@ -1203,6 +1208,7 @@ func TestGenNatGwStatefulSetModeFollowsExternalNad(t *testing.T) {
 		{name: "macvlan_nad_overrides_spec_annotation", nadConfig: macvlanNadConfig, specAnnotations: routedVethAnnot, wantRoutedVeth: false, wantReplicas: 1},
 		{name: "macvlan_nad_overrides_meta_annotation", nadConfig: macvlanNadConfig, metaAnnotations: routedVethAnnot, wantRoutedVeth: false, wantReplicas: 1},
 		{name: "ptp_nad_with_explicit_replicas", nadConfig: ptpNadConfig, replicas: 2, wantRoutedVeth: true, wantReplicas: 2},
+		{name: "ptp_nad_with_ipam_keeps_pod_allocation", nadConfig: ptpIPAMNadConfig, wantRoutedVeth: true, wantReplicas: 1, wantNet1IPAM: true},
 	}
 
 	for _, tc := range tests {
@@ -1263,9 +1269,102 @@ func TestGenNatGwStatefulSetModeFollowsExternalNad(t *testing.T) {
 			}
 			require.Equal(t, tc.wantRoutedVeth, hasModeEnv)
 
+			// A no-IPAM ptp net1 must not take a Pod address from the external subnet.
+			_, net1Skipped := sts.Spec.Template.Annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, "wan.default")]
+			require.Equal(t, tc.wantRoutedVeth && !tc.wantNet1IPAM, net1Skipped)
+
 			if tc.specAnnotations == nil {
 				require.Nil(t, gw.Spec.Annotations)
 			}
+		})
+	}
+}
+
+func TestParseNadPrimaryType(t *testing.T) {
+	tests := []struct {
+		config   string
+		wantType string
+		wantIPAM bool
+		wantErr  bool
+	}{
+		{config: `{"type":"ptp"}`, wantType: "ptp"},
+		{config: `{"type":"ptp","ipam":{}}`, wantType: "ptp"},
+		{config: `{"type":"ptp","ipam":{"type":"host-local"}}`, wantType: "ptp", wantIPAM: true},
+		{config: `{"plugins":[{"type":"macvlan","ipam":{"type":"kube-ovn"}},{"type":"tuning"}]}`, wantType: "macvlan", wantIPAM: true},
+		{config: `{"plugins":[{"type":"ptp"},{"type":"tuning","ipam":{"type":"x"}}]}`, wantType: "ptp"},
+		{config: `{}`, wantErr: true},
+		{config: `not-json`, wantErr: true},
+	}
+	for _, tc := range tests {
+		cniType, hasIPAM, err := parseNadPrimaryType(tc.config)
+		require.Equal(t, tc.wantErr, err != nil, tc.config)
+		require.Equal(t, tc.wantType, cniType, tc.config)
+		require.Equal(t, tc.wantIPAM, hasIPAM, tc.config)
+	}
+}
+
+func TestRoutedVethAnnotationsChangedOnNet1Allocation(t *testing.T) {
+	mode := map[string]string{util.VpcNatGatewayExternalAttachmentModeAnnotation: util.NatGwExternalAttachmentModeRoutedVeth}
+	skipped := map[string]string{
+		util.VpcNatGatewayExternalAttachmentModeAnnotation:           util.NatGwExternalAttachmentModeRoutedVeth,
+		fmt.Sprintf(util.AllocatedAnnotationTemplate, "wan.default"): "true",
+	}
+	require.True(t, routedVethAnnotationsChanged(mode, skipped))
+	require.False(t, routedVethAnnotationsChanged(skipped, skipped))
+	// macvlan gateways are never rolled because of the allocated annotation
+	allocated := map[string]string{fmt.Sprintf(util.AllocatedAnnotationTemplate, "wan.default"): "true"}
+	require.False(t, routedVethAnnotationsChanged(nil, allocated))
+}
+
+func TestReleaseNatGwNoIPAMNet1IPs(t *testing.T) {
+	wan := &kubeovnv1.Subnet{
+		ObjectMeta: metav1.ObjectMeta{Name: "external"},
+		Spec:       kubeovnv1.SubnetSpec{Provider: "wan.default", CIDRBlock: "192.168.1.0/24", Gateway: "192.168.1.1"},
+	}
+	gw := &kubeovnv1.VpcNatGateway{
+		ObjectMeta: metav1.ObjectMeta{Name: "gw"},
+		Spec:       kubeovnv1.VpcNatGatewaySpec{ExternalSubnets: []string{wan.Name}},
+	}
+	staleIP := &kubeovnv1.IP{ObjectMeta: metav1.ObjectMeta{Name: "vpc-nat-gw-gw-0.default.wan.default"}}
+	lanIP := &kubeovnv1.IP{ObjectMeta: metav1.ObjectMeta{Name: "vpc-nat-gw-gw-0.default"}}
+
+	newSts := func(annotations map[string]string) *appsv1.StatefulSet {
+		return &appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "vpc-nat-gw-gw", Namespace: "default"},
+			Spec:       appsv1.StatefulSetSpec{Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Annotations: annotations}}},
+		}
+	}
+	routedVeth := map[string]string{util.VpcNatGatewayExternalAttachmentModeAnnotation: util.NatGwExternalAttachmentModeRoutedVeth}
+	noIPAM := map[string]string{
+		util.VpcNatGatewayExternalAttachmentModeAnnotation:           util.NatGwExternalAttachmentModeRoutedVeth,
+		fmt.Sprintf(util.AllocatedAnnotationTemplate, "wan.default"): "true",
+	}
+
+	tests := []struct {
+		name        string
+		annotations map[string]string
+		wantStale   bool
+	}{
+		{name: "no_ipam_routed_veth_releases_net1_ip", annotations: noIPAM, wantStale: false},
+		{name: "routed_veth_with_ipam_keeps_net1_ip", annotations: routedVeth, wantStale: true},
+		{name: "macvlan_keeps_net1_ip", annotations: map[string]string{fmt.Sprintf(util.AllocatedAnnotationTemplate, "wan.default"): "true"}, wantStale: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+				Subnets: []*kubeovnv1.Subnet{wan},
+				IPs:     []*kubeovnv1.IP{staleIP, lanIP},
+			})
+			require.NoError(t, err)
+			c := fc.fakeController
+
+			require.NoError(t, c.releaseNatGwNoIPAMNet1IPs(gw, newSts(tc.annotations)))
+
+			_, err = c.config.KubeOvnClient.KubeovnV1().IPs().Get(context.Background(), staleIP.Name, metav1.GetOptions{})
+			require.Equal(t, tc.wantStale, err == nil)
+			// the eth0 LAN address is never touched
+			_, err = c.config.KubeOvnClient.KubeovnV1().IPs().Get(context.Background(), lanIP.Name, metav1.GetOptions{})
+			require.NoError(t, err)
 		})
 	}
 }

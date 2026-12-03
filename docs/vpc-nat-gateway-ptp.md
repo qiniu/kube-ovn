@@ -26,6 +26,8 @@ spec:
   gateway: 192.0.2.1
 ```
 
+NAD 不带 `ipam` 时，网关 Pod 不会从该 Subnet 占用地址，地址只留给 EIP 分配；NAD 带 `ipam` 时仍按原逻辑为 Pod 分配。升级前创建的无 IPAM `ptp` 网关会被重建一次，其 Pod 之前占用的外网地址随之释放。
+
 `provider` 的格式是 `<NAD 名称>.<NAD 命名空间>`。Subnet 的 `cidrBlock` 和 `gateway` 描述外部网络；它们不是 veth 两端的互联地址，`ptp` 不会据此为 `net1` 配置地址或默认路由。
 
 ## 在网关中引用

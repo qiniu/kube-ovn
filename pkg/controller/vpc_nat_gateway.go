@@ -27,6 +27,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
+	"github.com/kubeovn/kube-ovn/pkg/ovs"
 	"github.com/kubeovn/kube-ovn/pkg/request"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
@@ -284,6 +285,16 @@ func routedVethAnnotationsChanged(oldAnnots, newAnnots map[string]string) bool {
 		util.VpcNatGatewayExternalAttachmentModeAnnotation,
 	} {
 		if oldAnnots[key] != newAnnots[key] {
+			return true
+		}
+	}
+	if !util.IsNatGwRoutedVethMode(newAnnots) {
+		return false
+	}
+	// A routed-veth gateway created before net1 IPAM was skipped must be recreated to drop its Pod address.
+	allocatedSuffix := fmt.Sprintf(util.AllocatedAnnotationTemplate, "")
+	for key, val := range newAnnots {
+		if strings.HasSuffix(key, allocatedSuffix) && oldAnnots[key] != val {
 			return true
 		}
 	}
@@ -661,6 +672,11 @@ func (c *Controller) handleAddOrUpdateVpcNatGw(key string) error {
 			klog.Errorf("failed to patch nat gw sts status for nat gw %s, %v", key, err)
 			return err
 		}
+	}
+
+	if err = c.releaseNatGwNoIPAMNet1IPs(gw, newSts); err != nil {
+		klog.Errorf("failed to release net1 addresses of nat gw %s: %v", key, err)
+		return err
 	}
 
 	// Share-DNAT VIP state is written by Service reconcile only. Instance replacement is replayed
@@ -1454,7 +1470,7 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 	}
 
 	// The external attachment mode follows the external subnet NAD type: ptp means routed-veth, anything else macvlan.
-	nadType, err := c.getExternalNadPrimaryType(externalNadNamespace, externalNadName)
+	nadType, nadHasIPAM, err := c.getExternalNadPrimaryType(externalNadNamespace, externalNadName)
 	if err != nil {
 		klog.Errorf("failed to inspect external net-attach-def %s/%s for NAT gateway %s: %v", externalNadNamespace, externalNadName, gw.Name, err)
 		return nil, err
@@ -1553,7 +1569,13 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 	}
 
 	var net1V4Gateway, net1V6Gateway string
-	if !isRoutedVeth {
+	if isRoutedVeth {
+		if !nadHasIPAM {
+			// net1 of a no-IPAM ptp NAD only carries the daemon's point-to-point transport address,
+			// so the Pod must not take an address from the external subnet (EIPs still do).
+			templateAnnotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, natGwExternalProvider(externalNadNamespace, externalNadName))] = "true"
+		}
+	} else {
 		// Set the default routes to the external network
 		net1Subnet, err := c.subnetsLister.Get(util.GetNatGwExternalNetwork(gw.Spec.ExternalSubnets))
 		if err != nil {
@@ -1738,35 +1760,81 @@ func (c *Controller) getExternalSubnetNad(gw *kubeovnv1.VpcNatGateway) (string, 
 	return externalNadNamespace, externalSubnetName, nil
 }
 
-func (c *Controller) getExternalNadPrimaryType(nadNamespace, nadName string) (string, error) {
-	nad, err := c.netAttachLister.NetworkAttachmentDefinitions(nadNamespace).Get(nadName)
-	if err != nil {
-		return "", fmt.Errorf("failed to get external net-attach-def %s/%s: %w", nadNamespace, nadName, err)
-	}
-	cniType, err := parseNadPrimaryType(nad.Spec.Config)
-	if err != nil {
-		return "", fmt.Errorf("failed to parse external net-attach-def %s/%s config: %w", nadNamespace, nadName, err)
-	}
-	return cniType, nil
+// natGwExternalProvider is the provider name the Pod controller derives for a non-OVN attachment.
+func natGwExternalProvider(nadNamespace, nadName string) string {
+	return fmt.Sprintf("%s.%s", nadName, nadNamespace)
 }
 
-func parseNadPrimaryType(config string) (string, error) {
-	var raw struct {
-		Type    string `json:"type"`
-		Plugins []struct {
+// getExternalNadPrimaryType returns the primary CNI plugin type of the external NAD and whether it has an IPAM delegate.
+func (c *Controller) getExternalNadPrimaryType(nadNamespace, nadName string) (string, bool, error) {
+	nad, err := c.netAttachLister.NetworkAttachmentDefinitions(nadNamespace).Get(nadName)
+	if err != nil {
+		return "", false, fmt.Errorf("failed to get external net-attach-def %s/%s: %w", nadNamespace, nadName, err)
+	}
+	cniType, hasIPAM, err := parseNadPrimaryType(nad.Spec.Config)
+	if err != nil {
+		return "", false, fmt.Errorf("failed to parse external net-attach-def %s/%s config: %w", nadNamespace, nadName, err)
+	}
+	return cniType, hasIPAM, nil
+}
+
+func parseNadPrimaryType(config string) (string, bool, error) {
+	type plugin struct {
+		Type string `json:"type"`
+		IPAM struct {
 			Type string `json:"type"`
-		} `json:"plugins"`
+		} `json:"ipam"`
+	}
+	var raw struct {
+		plugin
+		Plugins []plugin `json:"plugins"`
 	}
 	if err := json.Unmarshal([]byte(config), &raw); err != nil {
-		return "", err
+		return "", false, err
 	}
-	if raw.Type != "" {
-		return raw.Type, nil
+	primary := raw.plugin
+	if primary.Type == "" && len(raw.Plugins) > 0 {
+		primary = raw.Plugins[0]
 	}
-	if len(raw.Plugins) > 0 && raw.Plugins[0].Type != "" {
-		return raw.Plugins[0].Type, nil
+	if primary.Type == "" {
+		return "", false, errors.New("missing CNI plugin type in net-attach-def config")
 	}
-	return "", errors.New("missing CNI plugin type in net-attach-def config")
+	return primary.Type, primary.IPAM.Type != "", nil
+}
+
+// releaseNatGwNoIPAMNet1IPs frees the external subnet addresses an older controller allocated to the
+// net1 of no-IPAM routed-veth gateway Pods; StatefulSet IP retention would otherwise keep them forever.
+func (c *Controller) releaseNatGwNoIPAMNet1IPs(gw *kubeovnv1.VpcNatGateway, sts *v1.StatefulSet) error {
+	annotations := sts.Spec.Template.Annotations
+	if !util.IsNatGwRoutedVethMode(annotations) {
+		return nil
+	}
+	nadNamespace, nadName, err := c.getExternalSubnetNad(gw)
+	if err != nil {
+		return err
+	}
+	provider := natGwExternalProvider(nadNamespace, nadName)
+	if annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, provider)] != "true" {
+		return nil
+	}
+	subnetName := util.GetNatGwExternalNetwork(gw.Spec.ExternalSubnets)
+	for i := range ptr.Deref(sts.Spec.Replicas, 1) {
+		podName := fmt.Sprintf("%s-%d", sts.Name, i)
+		portName := ovs.PodNameToPortName(podName, sts.Namespace, provider)
+		if _, err := c.ipsLister.Get(portName); err != nil {
+			if k8serrors.IsNotFound(err) {
+				continue
+			}
+			return err
+		}
+		klog.Infof("release external subnet address %s of no-IPAM NAT gateway pod %s/%s", portName, sts.Namespace, podName)
+		if err := c.config.KubeOvnClient.KubeovnV1().IPs().Delete(context.Background(), portName, metav1.DeleteOptions{}); err != nil && !k8serrors.IsNotFound(err) {
+			return fmt.Errorf("failed to delete ip %s: %w", portName, err)
+		}
+		c.ipam.ReleaseAddressByNic(fmt.Sprintf("%s/%s", sts.Namespace, podName), portName, subnetName)
+		c.updateSubnetStatusQueue.Add(subnetName)
+	}
+	return nil
 }
 
 func (c *Controller) cleanUpVpcNatGw() error {
