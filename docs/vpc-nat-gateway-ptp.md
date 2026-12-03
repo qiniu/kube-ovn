@@ -39,7 +39,7 @@ spec:
   noDefaultEIP: true
 ```
 
-网关的外部接入模式只由 `externalSubnets` 第一个 Subnet 的 NAD 类型决定：`ptp` 走 routed-veth，其余走 macvlan 路径，不需要 controller 参数或网关注解。`ovn.kubernetes.io/vpc_nat_gw_external_attachment_mode` 由 controller 写到网关 Pod 上，在 `VpcNatGateway` 上设置无效。
+网关的外部接入模式只由 `externalSubnets` 第一个 Subnet 的 NAD 类型决定：`ptp` 走 routed-veth，其余走 macvlan 路径，不需要 controller 参数或网关注解。列表中后续的 Subnet 不会挂到网关 Pod，也不参与模式判断；列表为空时使用默认的 `ovn-vpc-external-network`，模式由它的 NAD 决定。`ovn.kubernetes.io/vpc_nat_gw_external_attachment_mode` 由 controller 写到网关 Pod 上，在 `VpcNatGateway` 上设置无效。
 
 网关 Pod 就绪后，在业务流程配置地址之前运行：
 
