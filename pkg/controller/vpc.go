@@ -1031,8 +1031,9 @@ func diffPolicyRouteWithLogical(exists []*ovnnb.LogicalRouterPolicy, target []*k
 
 	for _, item := range exists {
 		klog.Infof("diffPolicyRouteWithLogical item: %+v", item)
+		// Policies owned by other reconcilers never appear in spec.policyRoutes and must survive this diff.
 		if item.ExternalIDs["vpc-egress-gateway"] != "" || item.ExternalIDs["subnet"] != "" ||
-			item.ExternalIDs["isU2ORoutePolicy"] == "true" {
+			item.ExternalIDs["isU2ORoutePolicy"] == "true" || item.ExternalIDs["vipRoute"] == "true" {
 			continue
 		}
 		policy := &kubeovnv1.PolicyRoute{

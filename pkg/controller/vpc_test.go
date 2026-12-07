@@ -493,6 +493,39 @@ func TestDiffPolicyRouteWithLogical_HandlesLegacyNextHopField(t *testing.T) {
 	require.Empty(t, adds)
 }
 
+// A spec.policyRoutes update must not delete the VIP routes the NAT gateway reconciler owns.
+func TestDiffPolicyRouteWithLogical_KeepsNatGwVipRoutes(t *testing.T) {
+	t.Parallel()
+
+	existing := []*ovnnb.LogicalRouterPolicy{
+		{
+			Priority:    util.NatGatewayVipPolicyPriority,
+			Match:       natGwVipRouteMatch("101.69.135.149"),
+			Action:      string(kubeovnv1.PolicyRouteActionReroute),
+			Nexthops:    []string{"10.0.1.24"},
+			ExternalIDs: natGwVipRouteExternalIDs("gw"),
+		},
+		{
+			Priority: 26504,
+			Match:    "ip4.src == 10.0.1.99",
+			Action:   string(kubeovnv1.PolicyRouteActionReroute),
+			Nexthops: []string{"100.64.0.9"},
+		},
+	}
+	target := []*kubeovnv1.PolicyRoute{{
+		Priority:  26504,
+		Match:     "ip4.src == 10.0.1.26",
+		Action:    kubeovnv1.PolicyRouteActionReroute,
+		NextHopIP: "100.64.0.17",
+	}}
+
+	dels, adds := diffPolicyRouteWithLogical(existing, target)
+	require.Equal(t, target, adds)
+	// the stale spec-owned policy is still removed
+	require.Len(t, dels, 1)
+	require.Equal(t, "ip4.src == 10.0.1.99", dels[0].Match)
+}
+
 func Test_reconcileVpcTunnelKey(t *testing.T) {
 	t.Parallel()
 
