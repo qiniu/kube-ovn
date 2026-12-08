@@ -256,10 +256,8 @@ func TestFipRebindSwapsClaimBetweenPodOperations(t *testing.T) {
 	})
 }
 
-// TestCreateOrUpdateEipCRClearsQoSLabels pins the update branch to the create branch: writing the
-// QoS credential only when the reference is non-empty leaves the previous UID behind, and the
-// in-use check counts that label.
-func TestCreateOrUpdateEipCRClearsQoSLabels(t *testing.T) {
+// Completing an allocation must clear a dropped QoS reference so it no longer counts as in use.
+func TestCompleteIptablesEipAllocationClearsQoSLabels(t *testing.T) {
 	eip := &kubeovnv1.IptablesEIP{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:   "eip",
@@ -273,7 +271,7 @@ func TestCreateOrUpdateEipCRClearsQoSLabels(t *testing.T) {
 	require.NoError(t, err)
 	c := fc.fakeController
 
-	require.NoError(t, c.createOrUpdateEipCR("eip", "1.1.1.1", "", "", "gw", "", "external", ""))
+	require.NoError(t, c.completeIptablesEipAllocation(eip.DeepCopy(), "1.1.1.1", "", "", "external"))
 
 	stored, err := c.config.KubeOvnClient.KubeovnV1().IptablesEIPs().Get(t.Context(), "eip", metav1.GetOptions{})
 	require.NoError(t, err)
