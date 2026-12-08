@@ -1135,3 +1135,45 @@ func TestHandleResetIptablesEipKeepsRedoPending(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, got.Status.Ready, "with no redo outstanding the reset still confirms readiness")
 }
+
+func TestHandleUpdateIptablesEipSkipsAddressDeletionWithoutStatusIP(t *testing.T) {
+	previous := vpcNatEnabled
+	vpcNatEnabled = "true"
+	t.Cleanup(func() { vpcNatEnabled = previous })
+
+	now := metav1.Now()
+	eip := &kubeovnv1.IptablesEIP{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "eip",
+			UID:               "eip-uid",
+			DeletionTimestamp: &now,
+			Finalizers:        []string{util.KubeOVNControllerFinalizer},
+		},
+		Spec: kubeovnv1.IptablesEIPSpec{
+			NatGwDp:        "gw",
+			ExternalSubnet: "external",
+			V4ip:           "192.0.2.10",
+		},
+	}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		IptablesEIPs:   []*kubeovnv1.IptablesEIP{eip},
+		VpcNatGateways: []*kubeovnv1.VpcNatGateway{fakeGw("gw")},
+		Pods:           []*corev1.Pod{runningNatGwPod("gw")},
+		Subnets: []*kubeovnv1.Subnet{{
+			ObjectMeta: metav1.ObjectMeta{Name: "external"},
+			Spec:       kubeovnv1.SubnetSpec{CIDRBlock: "192.0.2.0/26"},
+		}},
+	})
+	require.NoError(t, err)
+
+	c := fc.fakeController
+	c.execRulesInPod = func(_ *corev1.Pod, operation string, rules []string) error {
+		t.Errorf("unexpected gateway operation %q with rules %v", operation, rules)
+		return errors.New("unexpected gateway operation")
+	}
+	require.NoError(t, c.handleUpdateIptablesEip(eip.Name))
+
+	stored, err := c.config.KubeOvnClient.KubeovnV1().IptablesEIPs().Get(t.Context(), eip.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Empty(t, stored.Finalizers)
+}

@@ -400,7 +400,7 @@ func (c *Controller) handleUpdateIptablesEip(key string) error {
 				klog.Errorf("failed to get external subnet of eip %s: %v", key, err)
 				return err
 			}
-			if v4Cidr != "" {
+			if v4Cidr != "" && cachedEip.Status.IP != "" {
 				v4ipCidr, err := util.GetIPAddrWithMask(cachedEip.Status.IP, v4Cidr)
 				if err != nil {
 					err = fmt.Errorf("failed to get eip %s with mask by cidr %s: %w", cachedEip.Status.IP, v4Cidr, err)
