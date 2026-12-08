@@ -1845,9 +1845,6 @@ spec:
                 ip:
                   type: string
                   description: IP address assigned to the EIP
-                pendingIP:
-                  type: string
-                  description: IPv4 address reserved before gateway programming completes
                 nat:
                   type: string
                   description: NAT configuration status

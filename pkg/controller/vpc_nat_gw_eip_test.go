@@ -8,15 +8,12 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/util/workqueue"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	kubeovnfake "github.com/kubeovn/kube-ovn/pkg/client/clientset/versioned/fake"
 	kubeovninformerfactory "github.com/kubeovn/kube-ovn/pkg/client/informers/externalversions"
-	"github.com/kubeovn/kube-ovn/pkg/ovs"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
@@ -1139,228 +1136,44 @@ func TestHandleResetIptablesEipKeepsRedoPending(t *testing.T) {
 	require.True(t, got.Status.Ready, "with no redo outstanding the reset still confirms readiness")
 }
 
-func TestHandleUpdateIptablesEipDeletion(t *testing.T) {
+func TestHandleUpdateIptablesEipSkipsAddressDeletionWithoutStatusIP(t *testing.T) {
 	previous := vpcNatEnabled
 	vpcNatEnabled = "true"
 	t.Cleanup(func() { vpcNatEnabled = previous })
 
-	const addr = "192.0.2.10"
-	const cidr = "192.0.2.0/26"
-	subnet := &kubeovnv1.Subnet{
-		ObjectMeta: metav1.ObjectMeta{Name: util.GetExternalNetwork("")},
-		Spec: kubeovnv1.SubnetSpec{
-			CIDRBlock: cidr,
-			Provider:  util.OvnProvider,
+	now := metav1.Now()
+	eip := &kubeovnv1.IptablesEIP{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "eip",
+			UID:               "eip-uid",
+			DeletionTimestamp: &now,
+			Finalizers:        []string{util.KubeOVNControllerFinalizer},
 		},
-	}
-	for _, test := range []struct {
-		name           string
-		status         kubeovnv1.IptablesEIPStatus
-		allocate       bool
-		referenced     bool
-		qosRequested   bool
-		cleanupFails   bool
-		wantOperations []string
-	}{
-		{name: "requested address without an allocation"},
-		{
-			name:           "legacy allocation held in IPAM",
-			allocate:       true,
-			wantOperations: []string{natGwEipDel},
+		Spec: kubeovnv1.IptablesEIPSpec{
+			NatGwDp:        "gw",
+			ExternalSubnet: "external",
+			V4ip:           "192.0.2.10",
 		},
-		{
-			name:           "pending address after controller restart",
-			status:         kubeovnv1.IptablesEIPStatus{PendingIP: addr},
-			qosRequested:   true,
-			wantOperations: []string{natGwEipDel, natGwEipIngressQoSDel, natGwEipEgressQoSDel},
-		},
-		{
-			name:           "ready address",
-			status:         kubeovnv1.IptablesEIPStatus{IP: addr, Ready: true},
-			allocate:       true,
-			wantOperations: []string{natGwEipDel},
-		},
-		{
-			name:           "address cleanup must succeed before release",
-			status:         kubeovnv1.IptablesEIPStatus{PendingIP: addr},
-			allocate:       true,
-			cleanupFails:   true,
-			wantOperations: []string{natGwEipDel},
-		},
-		{
-			name:       "address still referenced by NAT",
-			status:     kubeovnv1.IptablesEIPStatus{IP: addr, Ready: true},
-			allocate:   true,
-			referenced: true,
-		},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			now := metav1.Now()
-			eip := &kubeovnv1.IptablesEIP{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "eip",
-					UID:               "eip-uid",
-					DeletionTimestamp: &now,
-					Finalizers:        []string{util.KubeOVNControllerFinalizer},
-				},
-				Spec:   kubeovnv1.IptablesEIPSpec{NatGwDp: "gw", V4ip: addr},
-				Status: test.status,
-			}
-			options := &FakeControllerOptions{
-				Subnets:        []*kubeovnv1.Subnet{subnet},
-				VpcNatGateways: []*kubeovnv1.VpcNatGateway{fakeGw("gw")},
-				Pods:           []*corev1.Pod{runningNatGwPod("gw")},
-				IptablesEIPs:   []*kubeovnv1.IptablesEIP{eip},
-			}
-			if test.qosRequested {
-				eip.Spec.QoSPolicy = "policy"
-			}
-			if test.referenced {
-				options.IptablesFIPs = []*kubeovnv1.IptablesFIPRule{{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:   "fip",
-						Labels: map[string]string{util.EipUIDLabel: string(eip.UID)},
-					},
-				}}
-			}
-			fc, err := newFakeControllerWithOptions(t, options)
-			require.NoError(t, err)
-			c := fc.fakeController
-			require.NoError(t, c.ipam.AddOrUpdateSubnet(subnet.Name, cidr, "", nil))
-			if test.allocate {
-				nic := ovs.PodNameToPortName(eip.Name, eip.Namespace, subnet.Spec.Provider)
-				_, _, _, err := c.ipam.GetStaticAddress(eip.Name, nic, addr, nil, subnet.Name, true)
-				require.NoError(t, err)
-			}
-
-			var operations []string
-			execError := errors.New("gateway cleanup failed")
-			c.execRulesInPod = func(_ *corev1.Pod, operation string, rules []string) error {
-				operations = append(operations, operation)
-				if operation == natGwEipDel {
-					require.Equal(t, []string{addr + "/26"}, rules)
-				} else {
-					require.Equal(t, []string{addr}, rules)
-				}
-				if test.cleanupFails {
-					return execError
-				}
-				return nil
-			}
-			err = c.handleUpdateIptablesEip(eip.Name)
-			if test.cleanupFails {
-				require.ErrorIs(t, err, execError)
-			} else {
-				require.NoError(t, err)
-			}
-			require.Equal(t, test.wantOperations, operations)
-			stored, err := c.config.KubeOvnClient.KubeovnV1().IptablesEIPs().Get(t.Context(), eip.Name, metav1.GetOptions{})
-			require.NoError(t, err)
-			if test.referenced || test.cleanupFails {
-				require.Contains(t, stored.Finalizers, util.KubeOVNControllerFinalizer)
-				require.True(t, c.ipam.ContainAddress(addr))
-			} else {
-				require.Empty(t, stored.Finalizers)
-				require.False(t, c.ipam.ContainAddress(addr))
-			}
-		})
-	}
-}
-
-func TestHandleAddIptablesEipRecordsAddressBeforeProgramming(t *testing.T) {
-	previous := vpcNatEnabled
-	vpcNatEnabled = "true"
-	t.Cleanup(func() { vpcNatEnabled = previous })
-
-	const cidr = "192.0.2.0/26"
-	subnet := &kubeovnv1.Subnet{
-		ObjectMeta: metav1.ObjectMeta{Name: util.GetExternalNetwork("")},
-		Spec:       kubeovnv1.SubnetSpec{CIDRBlock: cidr},
-	}
-	for _, requestedIP := range []string{"", "192.0.2.10"} {
-		t.Run("requested="+requestedIP, func(t *testing.T) {
-			eip := &kubeovnv1.IptablesEIP{
-				ObjectMeta: metav1.ObjectMeta{Name: "eip"},
-				Spec:       kubeovnv1.IptablesEIPSpec{NatGwDp: "gw", V4ip: requestedIP},
-			}
-			fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
-				Subnets:        []*kubeovnv1.Subnet{subnet},
-				VpcNatGateways: []*kubeovnv1.VpcNatGateway{fakeGw("gw")},
-				Pods:           []*corev1.Pod{runningNatGwPod("gw")},
-				IptablesEIPs:   []*kubeovnv1.IptablesEIP{eip},
-			})
-			require.NoError(t, err)
-			c := fc.fakeController
-			require.NoError(t, c.ipam.AddOrUpdateSubnet(subnet.Name, cidr, "", nil))
-
-			writeError := errors.New("status unavailable")
-			clientset := c.config.KubeOvnClient.(*kubeovnfake.Clientset)
-			clientset.PrependReactor("update", "iptables-eips", func(action k8stesting.Action) (bool, runtime.Object, error) {
-				update := action.(k8stesting.UpdateAction).GetObject().(*kubeovnv1.IptablesEIP)
-				if action.GetSubresource() == "status" && update.Status.Ready {
-					return true, nil, writeError
-				}
-				return false, nil, nil
-			})
-			client := clientset.KubeovnV1().IptablesEIPs()
-			var programmedIP string
-			c.execRulesInPod = func(_ *corev1.Pod, operation string, rules []string) error {
-				require.Equal(t, natGwEipAdd, operation)
-				stored, err := client.Get(t.Context(), eip.Name, metav1.GetOptions{})
-				require.NoError(t, err)
-				require.Contains(t, stored.Finalizers, util.KubeOVNControllerFinalizer)
-				require.Empty(t, stored.Status.IP)
-				require.False(t, stored.Status.Ready)
-				programmedIP = stored.Status.PendingIP
-				require.NotEmpty(t, programmedIP)
-				if requestedIP != "" {
-					require.Equal(t, requestedIP, programmedIP)
-				}
-				require.Equal(t, []string{programmedIP + "/26"}, rules)
-				return nil
-			}
-			require.ErrorIs(t, c.handleAddIptablesEip(eip.Name), writeError)
-			stored, err := client.Get(t.Context(), eip.Name, metav1.GetOptions{})
-			require.NoError(t, err)
-			require.NotEmpty(t, programmedIP)
-			require.Equal(t, programmedIP, stored.Status.PendingIP)
-			require.Empty(t, stored.Status.IP)
-			require.False(t, stored.Status.Ready)
-		})
-	}
-}
-
-func TestInitIPAMRestoresPendingIptablesEip(t *testing.T) {
-	t.Parallel()
-
-	const pendingIP = "192.0.2.10"
-	const requestedIP = "192.0.2.11"
-	subnet := &kubeovnv1.Subnet{
-		ObjectMeta: metav1.ObjectMeta{Name: util.GetExternalNetwork("")},
-		Spec: kubeovnv1.SubnetSpec{
-			CIDRBlock: "192.0.2.0/26",
-			Provider:  util.OvnProvider,
-		},
-	}
-	pending := &kubeovnv1.IptablesEIP{
-		ObjectMeta: metav1.ObjectMeta{Name: "pending"},
-		Status:     kubeovnv1.IptablesEIPStatus{PendingIP: pendingIP},
-	}
-	requested := &kubeovnv1.IptablesEIP{
-		ObjectMeta: metav1.ObjectMeta{Name: "requested"},
-		Spec:       kubeovnv1.IptablesEIPSpec{V4ip: requestedIP},
 	}
 	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
-		Subnets:      []*kubeovnv1.Subnet{subnet},
-		IptablesEIPs: []*kubeovnv1.IptablesEIP{pending, requested},
+		IptablesEIPs:   []*kubeovnv1.IptablesEIP{eip},
+		VpcNatGateways: []*kubeovnv1.VpcNatGateway{fakeGw("gw")},
+		Pods:           []*corev1.Pod{runningNatGwPod("gw")},
+		Subnets: []*kubeovnv1.Subnet{{
+			ObjectMeta: metav1.ObjectMeta{Name: "external"},
+			Spec:       kubeovnv1.SubnetSpec{CIDRBlock: "192.0.2.0/26"},
+		}},
 	})
 	require.NoError(t, err)
-	c := fc.fakeController
-	factory := kubeovninformerfactory.NewSharedInformerFactory(c.config.KubeOvnClient, 0)
-	c.virtualIpsLister = factory.Kubeovn().V1().Vips().Lister()
-	c.ovnEipsLister = factory.Kubeovn().V1().OvnEips().Lister()
 
-	require.NoError(t, c.InitIPAM())
-	require.Equal(t, pendingIP, c.iptablesEipIPv4FromIPAM(pending, subnet))
-	require.False(t, c.ipam.ContainAddress(requestedIP))
+	c := fc.fakeController
+	c.execRulesInPod = func(_ *corev1.Pod, operation string, rules []string) error {
+		t.Errorf("unexpected gateway operation %q with rules %v", operation, rules)
+		return errors.New("unexpected gateway operation")
+	}
+	require.NoError(t, c.handleUpdateIptablesEip(eip.Name))
+
+	stored, err := c.config.KubeOvnClient.KubeovnV1().IptablesEIPs().Get(t.Context(), eip.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Empty(t, stored.Finalizers)
 }

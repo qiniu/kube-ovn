@@ -54,9 +54,6 @@ type IptablesEIPStatus struct {
 	Redo      string `json:"redo" patchStrategy:"merge"`
 	Nat       string `json:"nat" patchStrategy:"merge"`
 	QoSPolicy string `json:"qosPolicy" patchStrategy:"merge"`
-	// PendingIP records the IPAM allocation before gateway programming completes.
-	// +optional
-	PendingIP string `json:"pendingIP,omitempty"`
 	// Conditions represents the latest state of the object
 	// +optional
 	// +patchMergeKey=type
