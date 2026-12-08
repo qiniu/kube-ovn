@@ -1,0 +1,19 @@
+suite: tunnel outer checksum configuration
+templates:
+  - ovncni-ds.yaml
+tests:
+  - it: enables the tunnel outer checksum by default
+    template: ovncni-ds.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --encap-checksum=true
+
+  - it: renders the tunnel outer checksum override
+    template: ovncni-ds.yaml
+    set:
+      func.ENCAP_CHECKSUM: false
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --encap-checksum=false

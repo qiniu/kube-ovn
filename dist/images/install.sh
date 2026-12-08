@@ -66,6 +66,8 @@ CERT_MANAGER_ISSUER_NAME=${CERT_MANAGER_ISSUER_NAME:-kube-ovn}
 ENABLE_ANP=${ENABLE_ANP:-false}
 ENABLE_DNS_NAME_RESOLVER=${ENABLE_DNS_NAME_RESOLVER:-false}
 SET_GENEVE_TX_OFF=${SET_GENEVE_TX_OFF:-false}
+# Outer UDP checksum of tunnel packets (ovn-encap-csum). See docs/geneve-gso-checksum.md before disabling.
+ENCAP_CHECKSUM=${ENCAP_CHECKSUM:-true}
 SET_VXLAN_TX_OFF=${SET_VXLAN_TX_OFF:-false}
 OVSDB_CON_TIMEOUT=${OVSDB_CON_TIMEOUT:-3}
 OVSDB_INACTIVITY_TIMEOUT=${OVSDB_INACTIVITY_TIMEOUT:-10}
@@ -5748,7 +5750,7 @@ spec:
         args:
           - --enable-mirror=$ENABLE_MIRROR
           - --enable-arp-detect-ip-conflict=$ENABLE_ARP_DETECT_IP_CONFLICT
-          - --encap-checksum=true
+          - --encap-checksum=$ENCAP_CHECKSUM
           - --service-cluster-ip-range=$SVC_CIDR
           - --iface=${IFACE}
           - --dpdk-tunnel-iface=${DPDK_TUNNEL_IFACE}

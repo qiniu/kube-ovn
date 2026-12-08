@@ -98,6 +98,8 @@ func:
   ENABLE_ANP: false
   ENABLE_DNS_NAME_RESOLVER: false
   SET_GENEVE_TX_OFF: false
+  # Outer UDP checksum of tunnel packets (ovn-encap-csum). See docs/geneve-gso-checksum.md before disabling.
+  ENCAP_CHECKSUM: true
   SET_VXLAN_TX_OFF: false
   OVSDB_CON_TIMEOUT: 3
   OVSDB_INACTIVITY_TIMEOUT: 10
