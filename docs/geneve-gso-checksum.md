@@ -48,8 +48,14 @@ inner TCP checksum and a wrong outer UDP checksum.
 
 ## Workarounds
 
-Pick one. Both were checked with the reproduction script below; the first one
-was also verified on the affected production nodes.
+Pick one. All three were checked with the reproduction script below; the first
+one was also verified on the affected production nodes.
+
+| Workaround | Where | Cost |
+| --- | --- | --- |
+| Segment completely on the bond | host | software segmentation of tunnel traffic with outer checksum |
+| Disable the outer UDP checksum | Kube-OVN | inner checksum validation on the receiver; segmentation stays offloaded |
+| Disable tx offload on the tunnel device | Kube-OVN | software segmentation and checksumming of all tunnel traffic |
 
 ### Segment completely on the bond
 
@@ -74,14 +80,46 @@ This sets `--encap-checksum=false` on `kube-ovn-cni`, which writes
 `ovn-encap-csum=false` to Open vSwitch on every start. Changing the value by
 hand with `ovs-vsctl` does not survive a `kube-ovn-cni` restart.
 
-Segmentation stays offloaded to the NIC. Consider before disabling:
+The bond and NIC offload settings stay as they are. Without the outer
+checksum the tunnel packets no longer need `tx-udp_tnl-csum-segmentation`; the
+NIC segments them with `tx-udp_tnl-segmentation`, which must be `on`:
+
+```bash
+ethtool -k <bond slave> | grep tx-udp_tnl-segmentation
+```
+
+The setting applies to the packets a node receives, not to the packets it
+sends: `ovn-encap-csum` is published in the chassis encap options, and the
+other nodes use it to configure their tunnel port towards this node. To stop
+the errors in one direction, change the receiving node; all directions are
+covered once every node has the new value. With an IPv4 underlay, nodes with
+different values interoperate, because a receiver accepts both.
+
+Consider before disabling:
 
 - Without the outer checksum the receiver has to validate the inner checksum.
   NICs that do not offload this for Geneve do it in software, which costs CPU
   on the receiving node. This cost has not been measured.
 - The Geneve and outer UDP headers are no longer covered by a checksum. The
   inner TCP/UDP checksum still covers the payload.
-- Behaviour with an IPv6 underlay has not been verified.
+- With an IPv6 underlay the receiver must accept zero checksums. OVS enables
+  this when it creates the tunnel device through netlink; check with
+  `ip -d link show genev_sys_6081 | grep udp6zerocsumrx`. Not tested.
+- Whether peers briefly interrupt traffic while they update the tunnel port
+  option has not been checked.
+
+### Disable tx offload on the tunnel device
+
+| Install method | Setting |
+| --- | --- |
+| `install.sh` | `SET_GENEVE_TX_OFF=true` |
+| `charts/kube-ovn` | `func.SET_GENEVE_TX_OFF=true` |
+| `charts/kube-ovn-v2` | `features.SET_GENEVE_TX_OFF=true` |
+
+`kube-ovn-cni` then runs `ethtool -K genev_sys_6081 tx off` on start. Packets
+reach the bond already segmented, so the bug is not triggered, but every
+tunnel packet is segmented and checksummed in software. It is the most
+expensive of the three; use it only if the other two are not possible.
 
 ## Reproduce
 
@@ -93,13 +131,14 @@ change the host network configuration.
 sudo hack/test-geneve-gso-csum.sh
 ```
 
-It runs three configurations three times and exits non-zero if a workaround
+It runs four configurations three times and exits non-zero if a workaround
 still shows checksum errors. Output on `7.0.0-44-generic`:
 
 ```text
-csum on,  bond csum-seg on  (bug)    rx=67108864  UdpInCsumErrors=355    max_frame_to_slave=1522
+csum on,  bond csum-seg on  (bug)    rx=67108864  UdpInCsumErrors=303    max_frame_to_slave=1522
 csum on,  bond csum-seg off          rx=67108864  UdpInCsumErrors=0      max_frame_to_slave=1522
 csum off, bond csum-seg on           rx=67108864  UdpInCsumErrors=0      max_frame_to_slave=24690
+csum on,  geneve tx off              rx=67108864  UdpInCsumErrors=0      max_frame_to_slave=1522
 kernel affected: yes
 ```
 
@@ -108,4 +147,5 @@ left segmentation to the lower device.
 
 The script uses veth instead of a NIC, so the second segmentation is full
 software GSO rather than partial GSO, and a kernel geneve device instead of
-OVS/OVN. The number of errors varies between runs.
+OVS/OVN. The number of errors varies between runs, and a single round of the
+bug case occasionally shows none.

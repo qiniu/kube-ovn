@@ -16,6 +16,7 @@ set -euo pipefail
 #   - ethtool -K bond0 tx-udp_tnl-csum-segmentation off
 #   - no outer UDP checksum (--encap-checksum=false), which also keeps
 #     segmentation offloaded to the slave
+#   - tx off on the geneve device (--set-geneve-tx-off=true)
 #
 # Topology, all in throwaway network namespaces (host config is not touched,
 # only the bonding/geneve/veth modules get loaded):
@@ -92,9 +93,10 @@ cnt() { X "$1" nstat -az "$2" | awk -v k="$2" '$1==k{print $2}'; }
 
 SIZE=$((64 * 1024 * 1024))
 ERRS=0
-run_case() { # $1 label, $2 geneve csum option, $3 bond0 tnl-csum-segmentation on|off
+run_case() { # $1 label, $2 geneve csum option, $3 bond0 tnl-csum-segmentation on|off, $4 geneve tx on|off
   mk_geneve "$2"
   X rtr ethtool -K bond0 tx-udp_tnl-csum-segmentation "$3" >/dev/null
+  X rtr ethtool -K geneve0 tx "$4" >/dev/null
   sleep 2
   X src ping -c1 -W2 10.2.0.2 >/dev/null
   local e0 cap rcv
@@ -120,11 +122,13 @@ echo "kernel $(uname -r), $SIZE bytes per case"
 affected=no
 failed=0
 for _ in 1 2 3; do
-  run_case "csum on,  bond csum-seg on  (bug)" udpcsum on
+  run_case "csum on,  bond csum-seg on  (bug)" udpcsum on on
   [ "$ERRS" -eq 0 ] || affected=yes
-  run_case "csum on,  bond csum-seg off" udpcsum off
+  run_case "csum on,  bond csum-seg off" udpcsum off on
   [ "$ERRS" -eq 0 ] || failed=1
-  run_case "csum off, bond csum-seg on" noudpcsum on
+  run_case "csum off, bond csum-seg on" noudpcsum on on
+  [ "$ERRS" -eq 0 ] || failed=1
+  run_case "csum on,  geneve tx off" udpcsum on off
   [ "$ERRS" -eq 0 ] || failed=1
 done
 echo "kernel affected: $affected"
