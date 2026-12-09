@@ -1,0 +1,24 @@
+suite: tunnel outer checksum configuration (v2)
+templates:
+  - agent/agent-daemonset.yaml
+tests:
+  - it: enables the tunnel outer checksum by default
+    template: agent/agent-daemonset.yaml
+    set:
+      masterNodes:
+        - "10.0.0.1"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --encap-checksum=true
+
+  - it: renders the tunnel outer checksum override
+    template: agent/agent-daemonset.yaml
+    set:
+      masterNodes:
+        - "10.0.0.1"
+      features.enableEncapChecksum: false
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --encap-checksum=false

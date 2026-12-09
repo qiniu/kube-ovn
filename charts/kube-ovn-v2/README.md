@@ -842,6 +842,7 @@ false
   "SET_GENEVE_TX_OFF": false,
   "SET_VXLAN_TX_OFF": false,
   "enableBgpLbVip": false,
+  "enableEncapChecksum": true,
   "enableExternalVpcs": false,
   "enableGwNftableLanipVip": true,
   "enableGwNftableLoadbalancerService": true,
@@ -871,6 +872,15 @@ false
 </pre>
 </td>
 			<td>Enable BGP LB VIP: use a bgp_lb_vip CRD as the IP source for LoadBalancer Services instead of a NAT-gateway EIP. Mutually exclusive with enableLoadbalancerService.</td>
+		</tr>
+		<tr>
+			<td>features.enableEncapChecksum</td>
+			<td>bool</td>
+			<td><pre lang="json">
+true
+</pre>
+</td>
+			<td>Set the outer UDP checksum on tunnel packets (ovn-encap-csum). See docs/geneve-gso-checksum.md before disabling.</td>
 		</tr>
 		<tr>
 			<td>features.enableExternalVpcs</td>

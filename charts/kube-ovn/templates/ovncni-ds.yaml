@@ -97,7 +97,11 @@ spec:
           - --enable-mirror={{- .Values.debug.ENABLE_MIRROR }}
           - --mirror-iface={{- .Values.debug.MIRROR_IFACE }}
           - --node-switch={{ .Values.networking.NODE_SUBNET }}
+          {{- if hasKey .Values.func "ENCAP_CHECKSUM" }}
+          - --encap-checksum={{ .Values.func.ENCAP_CHECKSUM }}
+          {{- else }}
           - --encap-checksum=true
+          {{- end }}
           - --service-cluster-ip-range=
           {{- if eq .Values.networking.NET_STACK "dual_stack" -}}
           {{ .Values.dual_stack.SVC_CIDR }}
