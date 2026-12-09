@@ -134,16 +134,26 @@ change the host network configuration.
 sudo hack/test-geneve-gso-csum.sh
 ```
 
-It runs four configurations three times and exits non-zero if a workaround
-still shows checksum errors. Output on `7.0.0-44-generic`:
+It runs all eight on/off combinations of the three settings three times and
+exits non-zero if any combination other than the default shows checksum
+errors. One round on `7.0.0-44-generic`:
 
 ```text
-csum on,  bond csum-seg on  (bug)    rx=67108864  UdpInCsumErrors=303    max_frame_to_slave=1522
-csum on,  bond csum-seg off          rx=67108864  UdpInCsumErrors=0      max_frame_to_slave=1522
-csum off, bond csum-seg on           rx=67108864  UdpInCsumErrors=0      max_frame_to_slave=24690
-csum on,  geneve tx off              rx=67108864  UdpInCsumErrors=0      max_frame_to_slave=1522
-kernel affected: yes
+encap-csum=on  bond-csum-seg=on  geneve-tx=on  rx=67108864  UdpInCsumErrors=249    max_frame_to_slave=1522
+encap-csum=on  bond-csum-seg=on  geneve-tx=off rx=67108864  UdpInCsumErrors=0      max_frame_to_slave=1522
+encap-csum=on  bond-csum-seg=off geneve-tx=on  rx=67108864  UdpInCsumErrors=0      max_frame_to_slave=1522
+encap-csum=on  bond-csum-seg=off geneve-tx=off rx=67108864  UdpInCsumErrors=0      max_frame_to_slave=1522
+encap-csum=off bond-csum-seg=on  geneve-tx=on  rx=67108864  UdpInCsumErrors=0      max_frame_to_slave=24690
+encap-csum=off bond-csum-seg=on  geneve-tx=off rx=67108864  UdpInCsumErrors=0      max_frame_to_slave=1522
+encap-csum=off bond-csum-seg=off geneve-tx=on  rx=67108864  UdpInCsumErrors=0      max_frame_to_slave=24690
+encap-csum=off bond-csum-seg=off geneve-tx=off rx=67108864  UdpInCsumErrors=0      max_frame_to_slave=1522
 ```
+
+`encap-csum` is `--encap-checksum`, `bond-csum-seg` is the bond's
+`tx-udp_tnl-csum-segmentation`, and `geneve-tx` is the inverse of
+`--set-geneve-tx-off`. Only the default, all on, shows errors. With
+`encap-csum=off` the bond setting makes no difference, so a node that already
+has the bond workaround can switch without touching it.
 
 `max_frame_to_slave` above the MTU means the bond passed large packets down and
 left segmentation to the lower device.

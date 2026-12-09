@@ -26,7 +26,8 @@ set -euo pipefail
 # partial GSO) and a kernel geneve device stands in for OVS/OVN.
 #
 # Usage: sudo hack/test-geneve-gso-csum.sh
-# Exits non-zero if a workaround still shows checksum errors.
+# Runs all eight on/off combinations of the three settings. Exits non-zero if
+# any combination other than the default (all on) shows checksum errors.
 
 for tool in ip ethtool tcpdump nstat socat; do
   command -v "$tool" >/dev/null || { echo "missing tool: $tool" >&2; exit 2; }
@@ -93,10 +94,10 @@ cnt() { X "$1" nstat -az "$2" | awk -v k="$2" '$1==k{print $2}'; }
 
 SIZE=$((64 * 1024 * 1024))
 ERRS=0
-run_case() { # $1 label, $2 geneve csum option, $3 bond0 tnl-csum-segmentation on|off, $4 geneve tx on|off
-  mk_geneve "$2"
-  X rtr ethtool -K bond0 tx-udp_tnl-csum-segmentation "$3" >/dev/null
-  X rtr ethtool -K geneve0 tx "$4" >/dev/null
+run_case() { # $1 geneve csum option, $2 bond0 tnl-csum-segmentation on|off, $3 geneve tx on|off
+  mk_geneve "$1"
+  X rtr ethtool -K bond0 tx-udp_tnl-csum-segmentation "$2" >/dev/null
+  X rtr ethtool -K geneve0 tx "$3" >/dev/null
   sleep 2
   X src ping -c1 -W2 10.2.0.2 >/dev/null
   local e0 cap rcv
@@ -114,22 +115,28 @@ run_case() { # $1 label, $2 geneve csum option, $3 bond0 tnl-csum-segmentation o
   kill "$cap" 2>/dev/null || true
   wait "$cap" 2>/dev/null || true
   ERRS=$(($(cnt dst UdpInCsumErrors) - e0))
-  printf '%-36s rx=%-9s UdpInCsumErrors=%-6s max_frame_to_slave=%s\n' "$1" \
+  printf 'encap-csum=%-3s bond-csum-seg=%-3s geneve-tx=%-3s rx=%-9s UdpInCsumErrors=%-6s max_frame_to_slave=%s\n' \
+    "$([ "$1" = udpcsum ] && echo on || echo off)" "$2" "$3" \
     "$(cat "$TMP/rx")" "$ERRS" "$(awk '{l=$NF} l>m{m=l} END{print m+0}' "$TMP/cap")"
 }
 
 echo "kernel $(uname -r), $SIZE bytes per case"
 affected=no
 failed=0
+# Only the default combination (all on) hits the bug; every other one must be clean.
 for _ in 1 2 3; do
-  run_case "csum on,  bond csum-seg on  (bug)" udpcsum on on
-  [ "$ERRS" -eq 0 ] || affected=yes
-  run_case "csum on,  bond csum-seg off" udpcsum off on
-  [ "$ERRS" -eq 0 ] || failed=1
-  run_case "csum off, bond csum-seg on" noudpcsum on on
-  [ "$ERRS" -eq 0 ] || failed=1
-  run_case "csum on,  geneve tx off" udpcsum on off
-  [ "$ERRS" -eq 0 ] || failed=1
+  for csum in udpcsum noudpcsum; do
+    for bond in on off; do
+      for tx in on off; do
+        run_case "$csum" "$bond" "$tx"
+        if [ "$csum$bond$tx" = udpcsumonon ]; then
+          [ "$ERRS" -eq 0 ] || affected=yes
+        else
+          [ "$ERRS" -eq 0 ] || failed=1
+        fi
+      done
+    done
+  done
 done
 echo "kernel affected: $affected"
-[ "$failed" -eq 0 ] || { echo "FAIL: a workaround still shows checksum errors" >&2; exit 1; }
+[ "$failed" -eq 0 ] || { echo "FAIL: a non-default combination shows checksum errors" >&2; exit 1; }
