@@ -116,8 +116,11 @@ Consider before disabling:
 | `charts/kube-ovn` | `func.SET_GENEVE_TX_OFF=true` |
 | `charts/kube-ovn-v2` | `features.SET_GENEVE_TX_OFF=true` |
 
-`kube-ovn-cni` then runs `ethtool -K genev_sys_6081 tx off` on start. Packets
-reach the bond already segmented, so the bug is not triggered, but every
+`kube-ovn-cni` then runs `ethtool -K genev_sys_6081 tx off` once on start. If
+the device does not exist yet, the step is skipped without an error, and the
+setting is not reapplied when the device is recreated; check with
+`ethtool -k genev_sys_6081 | grep tx-checksumming`. Packets are segmented on
+the tunnel device before encapsulation, so the bug is not triggered, but every
 tunnel packet is segmented and checksummed in software. It is the most
 expensive of the three; use it only if the other two are not possible.
 
