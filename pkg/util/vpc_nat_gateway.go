@@ -1,6 +1,7 @@
 package util
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +21,10 @@ import (
 
 // VpcNatGwNameDefaultPrefix is the default prefix appended to the name of the NAT gateways
 const VpcNatGwNameDefaultPrefix = "vpc-nat-gw"
+
+// NatGwConntrackSyncDefaultPort is the UDP port the NAT gateway replicas synchronize their
+// conntrack entries over when spec.conntrackSync.port is unset. It matches the CRD default.
+const NatGwConntrackSyncDefaultPort = 3780
 
 // VpcNatGwNamePrefix is appended to the name of the StatefulSet and Pods for NAT gateways
 var VpcNatGwNamePrefix = VpcNatGwNameDefaultPrefix
@@ -182,6 +187,59 @@ func GetNatGwReplicas(gw *kubeovnv1.VpcNatGateway) int32 {
 	return 1
 }
 
+func IsNatGwHAMode(gw *kubeovnv1.VpcNatGateway) bool {
+	return GetNatGwReplicas(gw) > 1
+}
+
+func IsNatGwActiveBackup(gw *kubeovnv1.VpcNatGateway) bool {
+	return IsNatGwHAMode(gw) && gw.Spec.HAMode == kubeovnv1.VpcNatGatewayHAModeActiveBackup
+}
+
+func IsNatGwConntrackSyncEnabled(gw *kubeovnv1.VpcNatGateway) bool {
+	return IsNatGwHAMode(gw) && gw.Spec.ConntrackSync.Enabled
+}
+
+func GenNatGwConntrackSyncGroup(uid string) string {
+	sum := sha256.Sum256([]byte(uid))
+	return fmt.Sprintf("239.%d.%d.%d", sum[0]%255, sum[1], sum[2]%254+1)
+}
+
+func NatGwConntrackSyncGroup(gw *kubeovnv1.VpcNatGateway) string {
+	if group := gw.Spec.ConntrackSync.MulticastGroup; group != "" {
+		return group
+	}
+	return GenNatGwConntrackSyncGroup(string(gw.UID))
+}
+
+func NatGwConntrackSyncPort(gw *kubeovnv1.VpcNatGateway) int32 {
+	if port := gw.Spec.ConntrackSync.Port; port != 0 {
+		return port
+	}
+	return NatGwConntrackSyncDefaultPort
+}
+
+func GroupInternalCIDRsAndNextHops(internalCIDRs []string, nextHops map[string]string) (map[int][]string, map[int]map[string]string) {
+	cidrsByAF := map[int][]string{4: {}, 6: {}}
+	for _, cidr := range internalCIDRs {
+		af := 4
+		if CheckProtocol(cidr) == kubeovnv1.ProtocolIPv6 {
+			af = 6
+		}
+		cidrsByAF[af] = append(cidrsByAF[af], cidr)
+	}
+
+	nextHopsByAF := map[int]map[string]string{4: {}, 6: {}}
+	for node, ip := range nextHops {
+		af := 4
+		if CheckProtocol(ip) == kubeovnv1.ProtocolIPv6 {
+			af = 6
+		}
+		nextHopsByAF[af][node] = ip
+	}
+
+	return cidrsByAF, nextHopsByAF
+}
+
 func parseMultusNetworkItem(token, defaultIface string) (map[string]any, error) {
 	token = strings.TrimSpace(token)
 	if token == "" {
@@ -300,6 +358,15 @@ func BuildNatGwMultusNetworks(transportNetwork, additionalNetworks, apiNadNamesp
 	return string(buf), nil
 }
 
+// NatGwPodHoldsEIPs gates host-side routes until an ActiveBackup replica is elected.
+func NatGwPodHoldsEIPs(pod *corev1.Pod) bool {
+	role := pod.Annotations[VpcNatGatewayActiveAnnotation]
+	if pod.Annotations[VpcNatGatewayHAModeAnnotation] == string(kubeovnv1.VpcNatGatewayHAModeActiveBackup) {
+		return role == "true"
+	}
+	return role != "false"
+}
+
 // GenNatGwPodAnnotations generates StatefulSet Pod template annotations for a NAT gateway.
 // userAnnotations contains user-defined annotations from gw.Spec.Annotations. System annotations
 // are set on top of it, overwriting any conflicts. additionalNetworks is optional, used when
@@ -317,6 +384,11 @@ func GenNatGwPodAnnotations(routedVeth bool, userAnnotations map[string]string, 
 		result[k] = v
 	}
 
+	delete(result, VpcNatGatewayActiveAnnotation)
+	delete(result, VpcNatGatewayHAModeAnnotation)
+	if IsNatGwActiveBackup(gw) {
+		result[VpcNatGatewayHAModeAnnotation] = string(gw.Spec.HAMode)
+	}
 	if routedVeth {
 		result[VpcNatGatewayExternalAttachmentModeAnnotation] = NatGwExternalAttachmentModeRoutedVeth
 	} else {

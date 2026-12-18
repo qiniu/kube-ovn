@@ -430,7 +430,7 @@ func (c *Controller) hasNatGwPodOnLocalNode(natGwDp string) bool {
 		klog.Errorf("failed to list NAT GW pods for %s: %v", natGwDp, err)
 	} else {
 		for _, pod := range pods {
-			if pod.Spec.NodeName == c.config.NodeName && !util.IsNatGwRoutedVethMode(pod.Annotations) {
+			if util.NatGwPodHoldsEIPs(pod) && pod.Spec.NodeName == c.config.NodeName && !util.IsNatGwRoutedVethMode(pod.Annotations) {
 				return true
 			}
 		}
@@ -447,7 +447,7 @@ func (c *Controller) hasNatGwPodOnLocalNode(natGwDp string) bool {
 		return false
 	}
 
-	return pod.Spec.NodeName == c.config.NodeName && !util.IsNatGwRoutedVethMode(pod.Annotations)
+	return util.NatGwPodHoldsEIPs(pod) && pod.Spec.NodeName == c.config.NodeName && !util.IsNatGwRoutedVethMode(pod.Annotations)
 }
 
 // shouldEnqueueIptablesEip checks if an EIP should be enqueued for route processing.
@@ -802,6 +802,10 @@ func (c *Controller) handleNatGwPodUpdate(oldPod, newPod *corev1.Pod) {
 		return
 	}
 
+	if util.NatGwPodHoldsEIPs(oldPod) != util.NatGwPodHoldsEIPs(newPod) {
+		c.enqueueEipsForNatGw(natGwName, false)
+		return
+	}
 	// Case 1: Pod moved from this node to another node - enqueue to delete routes
 	if oldNodeName == c.config.NodeName && newNodeName != c.config.NodeName {
 		klog.Infof("NAT GW pod %s moved from this node to %s, enqueuing EIPs to delete routes", newPod.Name, newNodeName)

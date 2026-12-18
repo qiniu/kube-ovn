@@ -69,16 +69,7 @@ func (c *Controller) initNodeRouteEIPMode() {
 	_, _ = pods.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc:    c.enqueueNatGwPod,
 		DeleteFunc: c.enqueueNatGwPod,
-		UpdateFunc: func(oldObj, newObj any) {
-			oldPod := oldObj.(*corev1.Pod)
-			newPod := newObj.(*corev1.Pod)
-			if oldPod.UID != newPod.UID || oldPod.Status.Phase != newPod.Status.Phase ||
-				!oldPod.DeletionTimestamp.Equal(newPod.DeletionTimestamp) ||
-				oldPod.Annotations[util.VpcNatGatewayInitAnnotation] != newPod.Annotations[util.VpcNatGatewayInitAnnotation] {
-				c.enqueueNatGwPod(oldPod)
-				c.enqueueNatGwPod(newPod)
-			}
-		},
+		UpdateFunc: c.enqueueUpdateNatGwPod,
 	})
 	// Register EIP event handlers for node route mode
 	eipInformer := c.kubeovnInformerFactory.Kubeovn().V1().IptablesEIPs().Informer()
@@ -91,12 +82,34 @@ func (c *Controller) initNodeRouteEIPMode() {
 
 const natGwPodSyncKey = "/local-nat-gw-pods"
 
+func (c *Controller) enqueueUpdateNatGwPod(oldObj, newObj any) {
+	oldPod := oldObj.(*corev1.Pod)
+	newPod := newObj.(*corev1.Pod)
+	if util.NatGwPodHoldsEIPs(oldPod) != util.NatGwPodHoldsEIPs(newPod) {
+		// EIP ownership changes also move BGP announcements for macvlan gateways.
+		if c.isLocalNatGwPod(oldPod) || c.isLocalNatGwPod(newPod) {
+			c.eipQueue.Add(natGwPodSyncKey)
+		}
+		return
+	}
+	if oldPod.UID != newPod.UID || oldPod.Status.Phase != newPod.Status.Phase ||
+		!oldPod.DeletionTimestamp.Equal(newPod.DeletionTimestamp) ||
+		oldPod.Annotations[util.VpcNatGatewayInitAnnotation] != newPod.Annotations[util.VpcNatGatewayInitAnnotation] {
+		c.enqueueNatGwPod(oldPod)
+		c.enqueueNatGwPod(newPod)
+	}
+}
+
+func (c *Controller) isLocalNatGwPod(pod *corev1.Pod) bool {
+	return pod.Spec.NodeName == c.config.NodeName && pod.Labels[util.VpcNatGatewayLabel] == "true"
+}
+
 func (c *Controller) enqueueNatGwPod(obj any) {
 	if tomb, ok := obj.(cache.DeletedFinalStateUnknown); ok {
 		obj = tomb.Obj
 	}
 	pod, ok := obj.(*corev1.Pod)
-	if ok && pod.Spec.NodeName == c.config.NodeName && pod.Labels[util.VpcNatGatewayLabel] == "true" && pod.Annotations[util.NatGwDrainAnnotation] == "true" {
+	if ok && c.isLocalNatGwPod(pod) && pod.Annotations[util.NatGwDrainAnnotation] == "true" {
 		c.eipQueue.Add(natGwPodSyncKey)
 	}
 }
@@ -348,17 +361,17 @@ func (c *Controller) localNatGwMember(natGwDp string) (*corev1.Pod, error) {
 	}
 	var draining *corev1.Pod
 	for _, pod := range pods {
-		if pod.Spec.NodeName == c.config.NodeName && util.IsNatGwDraining(pod) {
+		if util.NatGwPodHoldsEIPs(pod) && pod.Spec.NodeName == c.config.NodeName && util.IsNatGwDraining(pod) {
 			draining = pod
 		}
-		if pod.Spec.NodeName == c.config.NodeName && !isPodDeleting(pod) && isPodRunning(pod) {
+		if util.NatGwPodHoldsEIPs(pod) && pod.Spec.NodeName == c.config.NodeName && !isPodDeleting(pod) && isPodRunning(pod) {
 			return pod, nil
 		}
 	}
 	// Fallback to the legacy -0 pod name lookup for single-replica pods/fixtures without gateway labels.
 	defaultPodName := util.GenNatGwPodName(natGwDp)
 	if pod, getErr := c.gwPodsLister.Pods(c.config.VpcNatGwNamespace).Get(defaultPodName); getErr == nil {
-		if pod.Spec.NodeName == c.config.NodeName && !isPodDeleting(pod) && isPodRunning(pod) {
+		if util.NatGwPodHoldsEIPs(pod) && pod.Spec.NodeName == c.config.NodeName && !isPodDeleting(pod) && isPodRunning(pod) {
 			return pod, nil
 		}
 	}

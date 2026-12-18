@@ -406,17 +406,37 @@ func (c *Controller) syncNatGwVipStateForService(gwName string, applying *kubeov
 // computed desired state, so a caller that just computed it does not have to scan the DNAT lister
 // a second time (the Service reconcile computes the state to sync the VIP addresses first).
 func (c *Controller) applyNatGwVipStateForService(gwName string, desired map[string]string) error {
-	gw, err := c.vpcNatGatewayLister.Get(gwName)
-	if err != nil {
+	return c.withNatGwRoleLock(gwName, func() error {
+		gw, err := c.vpcNatGatewayLister.Get(gwName)
 		if k8serrors.IsNotFound(err) {
-			// The gateway is gone and its VPC routes went with it.
 			return nil
 		}
-		return err
-	}
-	pods, err := c.listNatGwPods(gw)
-	if err != nil {
-		return err
+		if err != nil {
+			return err
+		}
+		pods, err := c.listNatGwPods(gw)
+		if err != nil {
+			return err
+		}
+		return c.applyNatGwVipRoutes(gw, desired, pods)
+	})
+}
+
+// applyNatGwVipRoutes runs under the gateway role lock so a Service update
+// cannot restore the old next hop after a failover.
+func (c *Controller) applyNatGwVipRoutes(gw *kubeovnv1.VpcNatGateway, desired map[string]string, pods []*corev1.Pod) error {
+	gwName := gw.Name
+	if util.IsNatGwActiveBackup(gw) {
+		up, err := c.natGwBFDUpIPs(gw)
+		if err != nil {
+			return err
+		}
+		// Both Pods can still carry the active annotation during cutover.
+		active := electNatGwActivePod(pods, up)
+		pods = nil
+		if active != nil && isNatGwActivePod(active) {
+			pods = []*corev1.Pod{active}
+		}
 	}
 	nextHops, err := natGwVipRouteNextHops(gw, pods)
 	if err != nil {

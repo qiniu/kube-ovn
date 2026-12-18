@@ -24,6 +24,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
+	"github.com/kubeovn/kube-ovn/pkg/ovs"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
@@ -1032,7 +1033,7 @@ func diffPolicyRouteWithLogical(exists []*ovnnb.LogicalRouterPolicy, target []*k
 	for _, item := range exists {
 		klog.Infof("diffPolicyRouteWithLogical item: %+v", item)
 		// Policies owned by other reconcilers never appear in spec.policyRoutes and must survive this diff.
-		if item.ExternalIDs["vpc-egress-gateway"] != "" || item.ExternalIDs["subnet"] != "" ||
+		if item.ExternalIDs[ovs.ExternalIDVpcNatGateway] != "" || item.ExternalIDs["vpc-egress-gateway"] != "" || item.ExternalIDs["subnet"] != "" ||
 			item.ExternalIDs["isU2ORoutePolicy"] == "true" || item.ExternalIDs["vipRoute"] == "true" {
 			continue
 		}

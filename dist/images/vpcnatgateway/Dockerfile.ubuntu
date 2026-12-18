@@ -12,7 +12,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     apt install -y --no-install-recommends --auto-remove \
     bash \
     ca-certificates \
-    conntrack \
+    conntrack conntrackd \
     curl \
     iperf3 \
     iproute2 \
@@ -58,6 +58,7 @@ RUN curl -sSf -L --retry 5 -o /usr/bin/dumb-init \
 
 WORKDIR /kube-ovn
 COPY --chmod=0755 nat-gateway.sh /kube-ovn/
+COPY --chmod=0755 start-conntrackd.sh /kube-ovn/
 COPY --chmod=0755 lb-svc.sh /kube-ovn/
 RUN chmod +x /kube-ovn/*.sh
 

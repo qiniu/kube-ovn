@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"time"
 
@@ -140,6 +141,9 @@ func (c *Controller) enqueueUpdateIptablesEip(oldObj, newObj any) {
 	if oldEip.Status.Ready != newEip.Status.Ready || oldEip.Status.IP != newEip.Status.IP ||
 		(oldEip.DeletionTimestamp.IsZero() && !newEip.DeletionTimestamp.IsZero()) {
 		usable := newEip.DeletionTimestamp.IsZero() && newEip.Status.Ready && newEip.Status.IP != ""
+		if usable {
+			c.enqueueAddOrUpdateVpcNatGwByName(newEip.Spec.NatGwDp, "eip-ready")
+		}
 		if err := c.enqueueIptablesEipReferrers(newEip, usable); err != nil {
 			klog.Errorf("failed to enqueue referrers of eip %s: %v", newEip.Name, err)
 		}
@@ -307,6 +311,11 @@ func (c *Controller) handleAddIptablesEip(key string) error {
 		return err
 	}
 
+	if gw, err := c.vpcNatGatewayLister.Get(cachedEip.Spec.NatGwDp); err == nil && util.IsNatGwActiveBackup(gw) {
+		if err := c.forgetNatGwEipIntent(gw.Name, addrV4, gwNamespace); err != nil {
+			return err
+		}
+	}
 	// Trigger subnet status update after all operations complete
 	// At this point: IPAM allocated, IptablesEIP CR created with labels+status+finalizer
 	c.updateSubnetStatusQueue.Add(subnet.Name)
@@ -407,7 +416,9 @@ func (c *Controller) handleUpdateIptablesEip(key string) error {
 					klog.Error(err)
 					return err
 				}
-				if err = c.deleteEipInPod(cachedEip.Spec.NatGwDp, v4ipCidr, c.natEipNamespace(cachedEip)); err != nil {
+				if err = c.withNatGwRoleLock(cachedEip.Spec.NatGwDp, func() error {
+					return c.deleteEipInPod(cachedEip.Spec.NatGwDp, v4ipCidr, c.natEipNamespace(cachedEip))
+				}); err != nil {
 					klog.Errorf("failed to clean eip '%s' in pod, %v", key, err)
 					return err
 				}
@@ -618,11 +629,76 @@ func (c *Controller) GetEip(eipName string) (*kubeovnv1.IptablesEIP, error) {
 	return eip, nil
 }
 
+func (c *Controller) forgetNatGwEipIntent(dp, addr, ns string) error {
+	return c.withNatGwRoleLock(dp, func() error {
+		pods, err := c.listNatGwPodsByName(dp, ns)
+		if err != nil {
+			return err
+		}
+		for _, pod := range pods {
+			if !slices.Contains(strings.Fields(pod.Annotations[natGwEipIntentAnnotation]), addr) {
+				continue
+			}
+			if err := c.updateNatGwOwner(pod, func(p *corev1.Pod) {
+				remaining := slices.DeleteFunc(strings.Fields(p.Annotations[natGwEipIntentAnnotation]), func(value string) bool { return value == addr })
+				if len(remaining) == 0 {
+					delete(p.Annotations, natGwEipIntentAnnotation)
+				} else {
+					p.Annotations[natGwEipIntentAnnotation] = strings.Join(remaining, " ")
+				}
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 func (c *Controller) createEipInPod(dp, addrV4, ns string) error {
+	gw, err := c.vpcNatGatewayLister.Get(dp)
+	if err != nil && !k8serrors.IsNotFound(err) {
+		return err
+	}
+	if err == nil && util.IsNatGwHAMode(gw) {
+		return c.withNatGwRoleLock(dp, func() error {
+			fresh, getErr := c.config.KubeOvnClient.KubeovnV1().VpcNatGateways().Get(context.Background(), dp, metav1.GetOptions{})
+			if getErr != nil {
+				klog.Errorf("failed to get NAT gateway %s before EIP add: %v", dp, getErr)
+				return getErr
+			}
+			return c.createEipInPods(dp, addrV4, ns, util.IsNatGwActiveBackup(fresh))
+		})
+	}
+	return c.createEipInPods(dp, addrV4, ns, false)
+}
+
+func (c *Controller) createEipInPods(dp, addrV4, ns string, activeOnly bool) error {
 	gwPods, err := c.getNatGwPods(dp, ns, false)
 	if err != nil {
 		klog.Error(err)
 		return err
+	}
+	if activeOnly {
+		activePods := make([]*corev1.Pod, 0, 1)
+		for _, pod := range gwPods {
+			if isNatGwActivePod(pod) && slices.Contains(pod.Finalizers, natGwOwnerFinalizer) {
+				activePods = append(activePods, pod)
+			}
+		}
+		if len(activePods) != 1 {
+			return fmt.Errorf("nat gateway %s requires one confirmed active replica to hold EIP %s", dp, addrV4)
+		}
+		// An allocated IP can reach the pod before the EIP status update.
+		// Preserve that address on its owner across a failed update or restart.
+		owner := activePods[0]
+		if !slices.Contains(strings.Fields(owner.Annotations[natGwEipIntentAnnotation]), addrV4) {
+			if err := c.updateNatGwOwner(owner, func(p *corev1.Pod) {
+				p.Annotations[natGwEipIntentAnnotation] = strings.TrimSpace(p.Annotations[natGwEipIntentAnnotation] + " " + addrV4)
+			}); err != nil {
+				return err
+			}
+		}
+		gwPods = activePods
 	}
 	return c.execNatGwRulesInPods(gwPods, natGwEipAdd, []string{addrV4})
 }

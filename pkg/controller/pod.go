@@ -293,6 +293,9 @@ func (c *Controller) enqueueDeletePod(obj any) {
 func (c *Controller) enqueueUpdatePod(oldObj, newObj any) {
 	oldPod := oldObj.(*v1.Pod)
 	newPod := newObj.(*v1.Pod)
+	if newPod.Labels[util.VpcNatGatewayLabel] == "true" && (podReady(oldPod) != podReady(newPod) || natGwReplayReady(oldPod) != natGwReplayReady(newPod) || natGwSandboxStopped(oldPod) != natGwSandboxStopped(newPod) || !oldPod.DeletionTimestamp.Equal(newPod.DeletionTimestamp) || oldPod.Annotations[util.VpcNatGatewayInitAnnotation] != newPod.Annotations[util.VpcNatGatewayInitAnnotation]) {
+		c.enqueueAddOrUpdateVpcNatGwByName(newPod.Labels[util.VpcNatGatewayNameLabel], "pod-readiness")
+	}
 	c.enqueueVMIMigrationForBoundLauncher(oldPod, newPod)
 
 	// Pod might be targeted by manual endpoints and we need to recompute its port mappings

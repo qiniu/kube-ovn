@@ -225,6 +225,49 @@ func (c *Controller) handleDelVpcNatGw(key string) error {
 
 	c.vpcNatGwKeyMutex.LockKey(gwName)
 	defer func() { _ = c.vpcNatGwKeyMutex.UnlockKey(gwName) }()
+	gw, err := c.vpcNatGatewayLister.Get(gwName)
+	if err != nil && !k8serrors.IsNotFound(err) {
+		return err
+	}
+	hasHAFinalizer := gw != nil && controllerutil.ContainsFinalizer(gw, natGwHAFinalizer)
+	if hasHAFinalizer {
+		if gw.DeletionTimestamp.IsZero() {
+			// A live CR is also queued when the feature is disabled. Recheck the
+			// ConfigMap so a delayed shutdown event cannot tear down a re-enabled GW.
+			cm, err := c.configMapsLister.ConfigMaps(c.config.PodNamespace).Get(util.VpcNatGatewayConfig)
+			if err != nil && !k8serrors.IsNotFound(err) {
+				klog.Errorf("failed to check NAT ConfigMap before shutting down gateway %s: %v", gwName, err)
+				return err
+			}
+			if err == nil && cm.Data["enable-vpc-nat-gw"] != "false" {
+				return nil
+			}
+		}
+		if err = c.withNatGwRoleLock(gwName, func() error {
+			pods, err := c.listNatGwPods(gw)
+			if err != nil {
+				return err
+			}
+			for _, pod := range pods {
+				if controllerutil.ContainsFinalizer(pod, natGwOwnerFinalizer) {
+					_, addrs, err := c.natGwEipAddrs(gw)
+					if err != nil {
+						return err
+					}
+					if err = c.releaseNatGwOwner(pod, addrs); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			klog.Errorf("failed to release EIPs during shutdown of NAT gateway %s: %v", gwName, err)
+			return err
+		}
+		if err = c.cleanupNatGwHA(gw); err != nil {
+			return err
+		}
+	}
 	stsName := util.GenNatGwName(gwName)
 	klog.Infof("delete vpc nat gw %s in namespace %s", stsName, stsNamespace)
 	// The lanIP-as-Service-VIP per-gateway notes/caches are keyed by gwName and keyed handlers
@@ -234,26 +277,70 @@ func (c *Controller) handleDelVpcNatGw(key string) error {
 	c.natGwLanVipLastSync.Delete(gwName)
 	if err := c.config.KubeClient.AppsV1().StatefulSets(stsNamespace).Delete(context.Background(),
 		stsName, metav1.DeleteOptions{}); err != nil {
-		if k8serrors.IsNotFound(err) {
-			return nil
-		}
-		klog.Error(err)
-		return err
-	}
-
-	// Release the share DNAT VIP policy routes this gateway owns. The gateway object may already
-	// be gone; the periodic GC covers that case.
-	gw, err := c.vpcNatGatewayLister.Get(gwName)
-	if err != nil {
 		if !k8serrors.IsNotFound(err) {
-			klog.Error(err)
+			klog.Errorf("failed deleting StatefulSet %s/%s for gateway %s: %v", stsNamespace, stsName, gwName, err)
 			return err
 		}
+		if !hasHAFinalizer {
+			return nil
+		}
+	}
+	if hasHAFinalizer {
+		return c.setNatGwHAFinalizer(gw, false)
+	}
+	if gw == nil {
 		return nil
 	}
 	if err := c.OVNNbClient.DeleteLogicalRouterPolicies(gw.Spec.Vpc, util.NatGatewayVipPolicyPriority, natGwVipRouteExternalIDs(gw.Name)); err != nil {
 		klog.Error(err)
 		return err
+	}
+	return nil
+}
+
+const natGwHAFinalizer = "kubeovn.io/nat-gateway-ha"
+
+func (c *Controller) setNatGwHAFinalizer(gw *kubeovnv1.VpcNatGateway, add bool) error {
+	updated := gw.DeepCopy()
+	if add {
+		controllerutil.AddFinalizer(updated, natGwHAFinalizer)
+	} else {
+		controllerutil.RemoveFinalizer(updated, natGwHAFinalizer)
+	}
+	_, err := c.config.KubeOvnClient.KubeovnV1().VpcNatGateways().Update(context.Background(), updated, metav1.UpdateOptions{})
+	if err != nil {
+		klog.Errorf("failed updating HA finalizer for gateway %s: %v", gw.Name, err)
+	}
+	return err
+}
+
+func (c *Controller) cleanupNatGwHA(gw *kubeovnv1.VpcNatGateway) error {
+	ids := map[string]string{ovs.ExternalIDVendor: util.CniTypeName, ovs.ExternalIDVpcNatGateway: gw.Name}
+	exists, err := c.OVNNbClient.LogicalRouterExists(gw.Spec.Vpc)
+	if err != nil {
+		return err
+	}
+	if exists {
+		if err := c.OVNNbClient.DeleteLogicalRouterPolicies(gw.Spec.Vpc, util.NatGatewayVipPolicyPriority, natGwVipRouteExternalIDs(gw.Name)); err != nil {
+			klog.Errorf("failed deleting VIP policies of gateway %s: %v", gw.Name, err)
+			return err
+		}
+		for _, priority := range []int{util.NatGatewayStandbyPolicyPriority, util.NatGatewayPolicyPriority, util.NatGatewayDropPolicyPriority} {
+			if err := c.OVNNbClient.DeleteLogicalRouterPolicies(gw.Spec.Vpc, priority, ids); err != nil {
+				klog.Errorf("failed deleting HA policies of gateway %s at priority %d: %v", gw.Name, priority, err)
+				return err
+			}
+		}
+	}
+	sessions, err := c.OVNNbClient.FindBFD(ids)
+	if err != nil {
+		return err
+	}
+	for _, session := range sessions {
+		if err := c.OVNNbClient.DeleteBFD(session.UUID); err != nil {
+			klog.Errorf("failed deleting BFD session %s for gateway %s: %v", session.UUID, gw.Name, err)
+			return err
+		}
 	}
 	return nil
 }
@@ -635,7 +722,6 @@ func (c *Controller) handleAddOrUpdateVpcNatGw(key string) error {
 		needToCreate, oldSts = true, nil
 	}
 	gwChanged := isVpcNatGwChanged(gw)
-	needPatchStatus := gwChanged
 
 	newSts, err := c.genNatGwStatefulSet(gw, oldSts, natGwPodContainerRestartCount)
 	if err != nil {
@@ -662,7 +748,8 @@ func (c *Controller) handleAddOrUpdateVpcNatGw(key string) error {
 	// WARNING: Updating the StatefulSet Pod template triggers NAT GW Pod recreation.
 	// TODO: support hot update of runtime Pod annotations directly via patch
 	routedVethChanged := oldSts != nil && routedVethAnnotationsChanged(oldSts.Spec.Template.Annotations, newSts.Spec.Template.Annotations)
-	if gwChanged || needRestartRecovery || routedVethChanged {
+	if gwChanged || needRestartRecovery || routedVethChanged || natGwHAWorkloadChanged(oldSts, newSts) {
+		newSts.ResourceVersion = oldSts.ResourceVersion
 		podTemplateChanged := !reflect.DeepEqual(oldSts.Spec.Template, newSts.Spec.Template)
 		klog.Warningf("updating NAT gateway StatefulSet %s/%s: gateway spec changed=%t, restart recovery=%t, container restart count=%d, pod template changed=%t; a changed pod template triggers Pod recreation",
 			newSts.Namespace, newSts.Name, gwChanged, needRestartRecovery, natGwPodContainerRestartCount, podTemplateChanged)
@@ -673,12 +760,29 @@ func (c *Controller) handleAddOrUpdateVpcNatGw(key string) error {
 			return err
 		}
 	}
-
-	if needPatchStatus {
-		if err = c.patchNatGwStatus(key); err != nil {
-			klog.Errorf("failed to patch nat gw sts status for nat gw %s, %v", key, err)
+	if util.IsNatGwHAMode(gw) || controllerutil.ContainsFinalizer(gw, natGwHAFinalizer) || gw.Status.ActiveInstance != "" || slices.ContainsFunc(pods, natGwPodHasActiveBackupState) {
+		pods, err = c.listNatGwPods(gw)
+		if err != nil {
+			klog.Errorf("failed to list pods for HA reconciliation of nat gateway %s: %v", key, err)
 			return err
 		}
+		if util.IsNatGwHAMode(gw) && !controllerutil.ContainsFinalizer(gw, natGwHAFinalizer) {
+			if err := c.setNatGwHAFinalizer(gw, true); err != nil {
+				return err
+			}
+		}
+		if err = c.reconcileNatGwHA(gw, pods); err != nil {
+			return err
+		}
+		if !util.IsNatGwHAMode(gw) && controllerutil.ContainsFinalizer(gw, natGwHAFinalizer) {
+			if err := c.setNatGwHAFinalizer(gw, false); err != nil {
+				return err
+			}
+		}
+	}
+
+	if err = c.patchNatGwStatus(key); err != nil {
+		return err
 	}
 
 	pending, err := c.releaseNatGwNoIPAMNet1IPs(gw, newSts)
@@ -690,8 +794,8 @@ func (c *Controller) handleAddOrUpdateVpcNatGw(key string) error {
 		c.addOrUpdateVpcNatGatewayQueue.AddAfter(key, 3*time.Second)
 	}
 
-	// Share-DNAT VIP state is written by Service reconcile only. Instance replacement is replayed
-	// through handleUpdateVpcDnat, which enqueues the Services after the gateway is ready.
+	// Service reconciliation replays share-DNAT identities after instance replacement.
+	// HA reconciliation also updates their VIP routes when the active gateway changes.
 
 	// Handle QoS update (independent of StatefulSet changes)
 	var desiredQoS *kubeovnv1.QoSPolicy
@@ -767,6 +871,39 @@ func (c *Controller) rejectStaleVpcNatGwQoSGeneration(gw *kubeovnv1.VpcNatGatewa
 }
 
 func (c *Controller) handleInitVpcNatGw(key string) error {
+	if err := c.initVpcNatGwReplicas(key); err != nil {
+		return err
+	}
+	gw, err := c.vpcNatGatewayLister.Get(key)
+	if k8serrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !util.IsNatGwActiveBackup(gw) || !gw.DeletionTimestamp.IsZero() {
+		return nil
+	}
+	pods, err := c.listNatGwPods(gw)
+	if err != nil {
+		return err
+	}
+	var retryErr error
+	for _, pod := range pods {
+		if pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodRunning || natGwPodPendingInit(pod) || natGwReplayReady(pod) {
+			continue
+		}
+		if err := c.replayNatGwPod(gw, pod); err != nil {
+			klog.Errorf("failed to replay NAT gateway %s on %s/%s (%s): %v", key, pod.Namespace, pod.Name, pod.UID, err)
+			retryErr = err
+			continue
+		}
+		c.enqueueAddOrUpdateVpcNatGwByName(key, "replica-replayed")
+	}
+	return retryErr
+}
+
+func (c *Controller) initVpcNatGwReplicas(key string) error {
 	gw, err := c.vpcNatGatewayLister.Get(key)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
@@ -814,7 +951,7 @@ func (c *Controller) handleInitVpcNatGw(key string) error {
 		}
 		initAny = true
 	}
-	if !initAny {
+	if !initAny || util.IsNatGwActiveBackup(gw) {
 		return nil
 	}
 
@@ -1152,6 +1289,10 @@ func (c *Controller) handleUpdateNatGwSubnetRoute(natGwKey string) error {
 		klog.Error(err)
 		return err
 	}
+	return c.syncNatGwSubnetRoutes(gw, pods)
+}
+
+func (c *Controller) syncNatGwSubnetRoutes(gw *kubeovnv1.VpcNatGateway, pods []*corev1.Pod) error {
 	pod := pods[0]
 
 	v4InternalGw, _, err := c.GetGwBySubnet(gw.Spec.Subnet)
@@ -1311,6 +1452,9 @@ func (c *Controller) execNatGwRulesInPods(pods []*corev1.Pod, operation string, 
 // their values come from Services, EndpointSlices and CRs, and the script validates every field
 // itself, but argv keeps a payload from ever reaching a shell parser in the first place.
 func (c *Controller) execNatGwRules(pod *corev1.Pod, operation string, rules []string) error {
+	if c.execRulesInPod != nil {
+		return c.execRulesInPod(pod, operation, rules)
+	}
 	lockKey := fmt.Sprintf("nat-gw-exec:%s/%s", pod.Namespace, pod.Name)
 
 	c.vpcNatGwExecKeyMutex.LockKey(lockKey)
@@ -1527,6 +1671,17 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 		return nil, err
 	}
 
+	var bfdIP string
+	if gw.Spec.BFD.Enabled {
+		vpc, err := c.vpcsLister.Get(gw.Spec.Vpc)
+		if err != nil {
+			return nil, err
+		}
+		bfdIP = vpc.Status.BFDPort.IP
+		if bfdIP == "" || vpc.Status.BFDPort.Name == "" {
+			return nil, fmt.Errorf("waiting for BFD port on VPC %s for gateway %s", gw.Spec.Vpc, gw.Name)
+		}
+	}
 	// Add routes to join the services (is this still needed?)
 	// It seems like the script inside the NAT GW already does that
 	v4ClusterIPRange, v6ClusterIPRange := util.SplitStringIP(c.config.ServiceClusterIPRange)
@@ -1538,6 +1693,15 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 		routes = append(routes, request.Route{Destination: v6ClusterIPRange, Gateway: eth0V6Gateway})
 	}
 
+	if bfdIP != "" {
+		v4, v6 := util.SplitStringIP(bfdIP)
+		if v4 != "" && eth0V4Gateway != "" {
+			routes = append(routes, request.Route{Destination: v4 + "/32", Gateway: eth0V4Gateway})
+		}
+		if v6 != "" && eth0V6Gateway != "" {
+			routes = append(routes, request.Route{Destination: v6 + "/128", Gateway: eth0V6Gateway})
+		}
+	}
 	// Add gateway to join every subnet in the same VPC? (is this still needed?)
 	// Are we trying to give the NAT gateway access to every subnet in the VPC?
 	// I suspect this is to solve a problem where a static route is inserted to redirect all the traffic
@@ -1714,6 +1878,15 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 		// Add our container to the list of containers in the statefulset
 		sts.Spec.Template.Spec.Containers = append(sts.Spec.Template.Spec.Containers, *bgpSpeakerContainer)
 	}
+	if bfdIP != "" {
+		bfdContainer := vpcEgressGatewayContainerBFDD(c.config.Image, bfdIP, gw.Spec.BFD.MinTX, gw.Spec.BFD.MinRX, gw.Spec.BFD.Multiplier)
+		sts.Spec.Template.Spec.Volumes = append(sts.Spec.Template.Spec.Volumes, corev1.Volume{Name: "usr-local-sbin", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
+		sts.Spec.Template.Spec.Containers = append(sts.Spec.Template.Spec.Containers, bfdContainer)
+	}
+	if util.IsNatGwConntrackSyncEnabled(gw) {
+		sts.Spec.Template.Spec.Containers = append(sts.Spec.Template.Spec.Containers,
+			genNatGwConntrackdContainer(vpcNatImage, util.NatGwConntrackSyncGroup(gw), util.NatGwConntrackSyncPort(gw)))
+	}
 
 	// Mount NAT gateway scripts from host path if configured.
 	// This allows operators to update scripts without rebuilding the container image,
@@ -1754,6 +1927,33 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 	}
 
 	return sts, nil
+}
+
+// Compare the HA settings owned by this controller, excluding API-server defaults.
+func natGwHAWorkloadChanged(old, desired *v1.StatefulSet) bool {
+	if *old.Spec.Replicas != *desired.Spec.Replicas || old.Spec.Template.Annotations[util.VpcNatGatewayHAModeAnnotation] != desired.Spec.Template.Annotations[util.VpcNatGatewayHAModeAnnotation] {
+		return true
+	}
+	for _, name := range []string{"bfdd", "conntrackd"} {
+		enabled := func(c corev1.Container) bool { return c.Name == name }
+		a, b := slices.IndexFunc(old.Spec.Template.Spec.Containers, enabled), slices.IndexFunc(desired.Spec.Template.Spec.Containers, enabled)
+		if a < 0 || b < 0 {
+			if a != b {
+				return true
+			}
+			continue
+		}
+		from, to := old.Spec.Template.Spec.Containers[a], desired.Spec.Template.Spec.Containers[b]
+		if from.Image != to.Image || len(from.Env) != len(to.Env) {
+			return true
+		}
+		for i, e := range to.Env {
+			if from.Env[i].Name != e.Name || from.Env[i].Value != e.Value {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // getExternalSubnetNad returns the namespace and name of the NetworkAttachmentDefinition associated with
@@ -2197,6 +2397,11 @@ func (c *Controller) patchNatGwStatus(key string) error {
 		return err
 	}
 	gw := oriGw.DeepCopy()
+	pods, err := c.listNatGwPods(gw)
+	if err != nil {
+		klog.Errorf("failed to list pods for nat gateway %s status: %v", key, err)
+		return err
+	}
 
 	if !slices.Equal(gw.Spec.ExternalSubnets, gw.Status.ExternalSubnets) {
 		gw.Status.ExternalSubnets = gw.Spec.ExternalSubnets
@@ -2214,8 +2419,16 @@ func (c *Controller) patchNatGwStatus(key string) error {
 		gw.Status.Affinity = gw.Spec.Affinity
 		changed = true
 	}
+	if active := natGwActivePodName(gw, pods); active != gw.Status.ActiveInstance {
+		gw.Status.ActiveInstance = active
+		changed = true
+	}
+	if syncStatus := natGwConntrackSyncStatus(gw, pods); syncStatus != gw.Status.ConntrackSync {
+		gw.Status.ConntrackSync = syncStatus
+		changed = true
+	}
 	if changed {
-		bytes, err := gw.Status.Bytes()
+		bytes, err := util.GenerateMergePatchPayload(oriGw, gw)
 		if err != nil {
 			klog.Error(err)
 			return err
@@ -2230,6 +2443,55 @@ func (c *Controller) patchNatGwStatus(key string) error {
 		}
 	}
 	return nil
+}
+
+func natGwConntrackSyncStatus(gw *kubeovnv1.VpcNatGateway, pods []*corev1.Pod) kubeovnv1.VpcNatGatewayConntrackSyncStatus {
+	if !util.IsNatGwConntrackSyncEnabled(gw) {
+		return kubeovnv1.VpcNatGatewayConntrackSyncStatus{}
+	}
+	status := kubeovnv1.VpcNatGatewayConntrackSyncStatus{
+		Enabled:        true,
+		MulticastGroup: util.NatGwConntrackSyncGroup(gw),
+		Port:           util.NatGwConntrackSyncPort(gw),
+		Ready:          len(pods) == int(util.GetNatGwReplicas(gw)),
+	}
+	for _, pod := range pods {
+		if !natGwPodSyncConfigMatches(pod, status.MulticastGroup, status.Port) {
+			status.Ready = false
+			break
+		}
+		ready := false
+		for _, container := range pod.Status.ContainerStatuses {
+			if container.Name == "conntrackd" && container.Ready && pod.DeletionTimestamp == nil {
+				ready = true
+				break
+			}
+		}
+		if !ready {
+			status.Ready = false
+			break
+		}
+	}
+	return status
+}
+
+func natGwPodSyncConfigMatches(pod *corev1.Pod, group string, port int32) bool {
+	for _, container := range pod.Spec.Containers {
+		if container.Name != "conntrackd" {
+			continue
+		}
+		var actualGroup, actualPort string
+		for _, env := range container.Env {
+			switch env.Name {
+			case "CONNTRACK_SYNC_GROUP":
+				actualGroup = env.Value
+			case "CONNTRACK_SYNC_PORT":
+				actualPort = env.Value
+			}
+		}
+		return group == actualGroup && actualPort == strconv.Itoa(int(port))
+	}
+	return false
 }
 
 func (c *Controller) execNatGwQoS(gw *kubeovnv1.VpcNatGateway, qos, operation string) error {

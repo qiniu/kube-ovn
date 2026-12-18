@@ -477,6 +477,13 @@ spec:
         - jsonPath: .spec.subnet
           name: Subnet
           type: string
+        - jsonPath: .spec.conntrackSync.enabled
+          name: ConntrackSync
+          type: boolean
+        - jsonPath: .status.activeInstance
+          name: Active
+          priority: 1
+          type: string
         - jsonPath: .spec.lanIp
           name: LanIP
           type: string
@@ -505,6 +512,32 @@ spec:
                 qosPolicy:
                   type: string
                   description: QoS policy applied to the NAT gateway
+                activeInstance:
+                  description: Name of the active Pod in ActiveBackup mode, empty when
+                    none is elected
+                  type: string
+                conntrackSync:
+                  description: Conntrack synchronization state observed on the gateway
+                    replicas
+                  properties:
+                    enabled:
+                      description: Whether conntrack synchronization is configured on
+                        the gateway
+                      type: boolean
+                    multicastGroup:
+                      description: |-
+                        Multicast group the replicas synchronize over, derived from the gateway UID when
+                        spec.conntrackSync.multicastGroup is empty
+                      type: string
+                    port:
+                      description: UDP port the replicas synchronize over
+                      format: int32
+                      type: integer
+                    ready:
+                      description: Whether the conntrackd container is ready on every
+                        gateway replica
+                      type: boolean
+                  type: object
                 hairpinSnat:
                   type: string
                   description: State of the lanIP fallback hairpin SNAT programmed on the NAT gateway (enable, disable, or unsupported when the running gateway image cannot switch it)
@@ -910,6 +943,96 @@ spec:
                     dstBurst:
                       type: string
                       description: TCP SYN burst limit per destination IP (packet count, e.g. "40000").
+                bfd:
+                  description: BFD configuration for health monitoring and automatic
+                    failover (HA mode only)
+                  properties:
+                    enabled:
+                      default: false
+                      description: |-
+                        Enable BFD health monitoring
+                        When enabled, each gateway instance establishes a BFD session with the VPC's BFD port.
+                        The VPC's spec.bfdPort.enabled must also be set to true.
+                      type: boolean
+                    minRX:
+                      default: 1000
+                      description: |-
+                        BFD minimum receive interval in milliseconds
+                        This is the minimum interval at which this gateway expects to receive BFD control packets.
+                      format: int32
+                      maximum: 3600000
+                      minimum: 1
+                      type: integer
+                    minTX:
+                      default: 1000
+                      description: |-
+                        BFD minimum transmit interval in milliseconds
+                        This is the minimum interval at which this gateway will send BFD control packets.
+                      format: int32
+                      maximum: 3600000
+                      minimum: 1
+                      type: integer
+                    multiplier:
+                      default: 3
+                      description: |-
+                        BFD detection multiplier
+                        Number of missed BFD packets before declaring the session down.
+                        Detection time = MinRX * Multiplier
+                      format: int32
+                      maximum: 255
+                      minimum: 1
+                      type: integer
+                  type: object
+                conntrackSync:
+                  description: Conntrack synchronization between replicas (HA mode only)
+                  properties:
+                    enabled:
+                      default: false
+                      description: |-
+                        Enable conntrack synchronization between the gateway replicas.
+                        Only supported in HA mode (replicas > 1); toggling it recreates the gateway Pods.
+                      type: boolean
+                    multicastGroup:
+                      description: |-
+                        IPv4 multicast group used to synchronize conntrack entries, preferably in 239.0.0.0/8.
+                        When empty, a group in 239.0.0.0/8 is derived from the gateway UID so that two gateways
+                        sharing a subnet do not exchange state.
+                      type: string
+                    port:
+                      default: 3780
+                      description: UDP port used to synchronize conntrack entries.
+                      format: int32
+                      maximum: 65535
+                      minimum: 1
+                      type: integer
+                  type: object
+                haMode:
+                  default: ActiveActive
+                  description: |-
+                    How the replicas share the traffic (HA mode only).
+                    ActiveActive spreads the traffic over every replica. ActiveBackup elects a single active
+                    replica: it alone is the OVN next hop and holds the EIPs, so ARP and BGP announce them from
+                    it only, while the other replicas keep the NAT rules and stand by.
+                  enum:
+                  - ActiveActive
+                  - ActiveBackup
+                  type: string
+                internalCIDRs:
+                  description: |-
+                    Internal CIDRs for OVN route injection.
+                    Traffic from these CIDRs destined for 0.0.0.0/0 or ::/0 will be routed to NAT gateway instances.
+                    This field is cumulative with internalSubnets.
+                  items:
+                    type: string
+                  type: array
+                internalSubnets:
+                  description: |-
+                    Internal subnets by name (resolved to CIDRs) for OVN route injection.
+                    Traffic from these subnets destined for 0.0.0.0/0 or ::/0 will be routed to NAT gateway instances.
+                    This field is cumulative with internalCIDRs.
+                  items:
+                    type: string
+                  type: array
                 bgpSpeaker:
                   type: object
                   description: BGP speaker configuration

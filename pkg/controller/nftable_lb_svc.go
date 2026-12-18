@@ -215,6 +215,8 @@ func (c *Controller) enqueueGwNftableLbServicesForEIP(eipName string) {
 }
 
 func (c *Controller) handleAddOrUpdateGwNftableLbService(key string) error {
+	c.natGwServiceReplayMutex.Lock()
+	defer c.natGwServiceReplayMutex.Unlock()
 	// With both feature gates off still run: nftableLbSvcQualifies qualifies nothing then, so
 	// the reconcile is a teardown-only path for Services the feature had managed, and their
 	// controller finalizer would never be released if this handler refused to work.

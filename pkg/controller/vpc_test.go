@@ -17,6 +17,7 @@ import (
 	"k8s.io/utils/keymutex"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
+	"github.com/kubeovn/kube-ovn/pkg/ovs"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
@@ -504,6 +505,11 @@ func TestDiffPolicyRouteWithLogical_KeepsNatGwVipRoutes(t *testing.T) {
 			Action:      string(kubeovnv1.PolicyRouteActionReroute),
 			Nexthops:    []string{"10.0.1.24"},
 			ExternalIDs: natGwVipRouteExternalIDs("gw"),
+		},
+		{
+			Priority:    util.NatGatewayPolicyPriority,
+			Match:       "ip4.src == 10.0.1.0/24",
+			ExternalIDs: map[string]string{ovs.ExternalIDVpcNatGateway: "gw"},
 		},
 		{
 			Priority: 26504,

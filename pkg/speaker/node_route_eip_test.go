@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -287,4 +288,30 @@ func (f *fakePodNamespaceLister) Get(name string) (*corev1.Pod, error) {
 		return p, nil
 	}
 	return nil, errors.New("pod not found")
+}
+
+func TestMacvlanNatGwRoleChangeEnqueuesLocalReconcile(t *testing.T) {
+	c := &Controller{config: &Configuration{NodeName: "node-a"}}
+	c.initTestQueue()
+	defer c.eipQueue.ShutDown()
+	active := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Labels:      util.GenNatGwLabels("gw"),
+			Annotations: map[string]string{util.VpcNatGatewayActiveAnnotation: "true"},
+		},
+		Spec: corev1.PodSpec{NodeName: "node-a"},
+	}
+	standby := active.DeepCopy()
+	standby.Annotations[util.VpcNatGatewayActiveAnnotation] = "false"
+	for _, transition := range [][2]*corev1.Pod{{active, standby}, {standby, active}} {
+		c.enqueueUpdateNatGwPod(transition[0], transition[1])
+		require.Equal(t, 1, c.eipQueue.Len())
+		key, _ := c.eipQueue.Get()
+		c.eipQueue.Done(key)
+		require.Equal(t, natGwPodSyncKey, key)
+	}
+	c.enqueueUpdateNatGwPod(active, active.DeepCopy())
+	c.config.NodeName = "node-b"
+	c.enqueueUpdateNatGwPod(active, standby)
+	require.Zero(t, c.eipQueue.Len())
 }

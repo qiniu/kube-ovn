@@ -8,6 +8,7 @@ import (
 	"github.com/ovn-kubernetes/libovsdb/cache"
 	"github.com/ovn-kubernetes/libovsdb/model"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
 	"github.com/kubeovn/kube-ovn/pkg/util"
@@ -178,6 +179,20 @@ func (c *OVNNbClient) MonitorBFD() {
 		},
 		DeleteFunc: func(table string, model model.Model) {
 			c.bfdDelL3HAHandler(table, model)
+		},
+	})
+}
+
+func (c *OVNNbClient) OnNatGwBFDStatusChange(handler func(gateway string)) {
+	c.ovsDbClient.Cache().AddEventHandler(&cache.EventHandlerFuncs{
+		UpdateFunc: func(tableName string, oldModel, newModel model.Model) {
+			if tableName != ovnnb.BFDTable {
+				return
+			}
+			oldBFD, newBFD := oldModel.(*ovnnb.BFD), newModel.(*ovnnb.BFD)
+			if gateway := newBFD.ExternalIDs[ExternalIDVpcNatGateway]; gateway != "" && !ptr.Equal(oldBFD.Status, newBFD.Status) {
+				handler(gateway)
+			}
 		},
 	})
 }

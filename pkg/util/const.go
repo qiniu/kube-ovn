@@ -39,6 +39,8 @@ const (
 	// from). A Service without it is not handled.
 	VpcNatGatewayAnnotation                 = "ovn.kubernetes.io/vpc_nat_gw"
 	VpcNatGatewayInitAnnotation             = "ovn.kubernetes.io/vpc_nat_gw_init"
+	VpcNatGatewayHAModeAnnotation           = "ovn.kubernetes.io/vpc_nat_gw_ha_mode"
+	VpcNatGatewayActiveAnnotation           = "ovn.kubernetes.io/vpc_nat_gw_active"
 	VpcNatGatewayContainerRestartAnnotation = "ovn.kubernetes.io/vpc_nat_gw_container_restarted"
 	VpcNatGatewayActivatedAnnotation        = "ovn.kubernetes.io/vpc_nat_gw_activated"
 	// VpcNatGatewayExternalAttachmentModeAnnotation is written by the controller on the NAT gateway Pod
@@ -281,6 +283,7 @@ const (
 	EgressGatewayDropPolicyPriority  = 29090
 	EgressGatewayPolicyPriority      = 29100
 	EgressGatewayLocalPolicyPriority = 29150
+	NatGatewayStandbyPolicyPriority  = 29180
 	NatGatewayDropPolicyPriority     = 29190
 	NatGatewayPolicyPriority         = 29200
 	NatGatewayVipPolicyPriority      = 29210 // routes VPC traffic destined for a share DNAT VIP to the gateway

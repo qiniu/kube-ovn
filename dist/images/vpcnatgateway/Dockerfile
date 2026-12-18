@@ -17,6 +17,7 @@ RUN set -ex \
 WORKDIR /kube-ovn
 COPY --chmod=0755 nat-gateway.sh /kube-ovn/
 COPY --chmod=0755 lb-svc.sh /kube-ovn/
+COPY --chmod=0755 start-conntrackd.sh /kube-ovn/
 RUN chmod +x /kube-ovn/*.sh
 
 # Container startup command. The controller does not override this,

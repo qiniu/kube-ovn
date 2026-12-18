@@ -62,6 +62,17 @@ type VpcNatGatewaySpec struct {
 	QoSPolicy string `json:"qosPolicy"`
 	// BGP speaker configuration
 	BgpSpeaker VpcBgpSpeaker `json:"bgpSpeaker"`
+	// BFD configuration for health monitoring and automatic failover (HA mode only).
+	BFD VpcNatGatewayBFDConfig `json:"bfd,omitempty"`
+	// Conntrack synchronization between replicas (HA mode only).
+	ConntrackSync VpcNatGatewayConntrackSyncConfig `json:"conntrackSync,omitempty"`
+	// How the replicas share traffic in HA mode.
+	// +kubebuilder:default=ActiveActive
+	// +kubebuilder:validation:Enum=ActiveActive;ActiveBackup
+	HAMode VpcNatGatewayHAMode `json:"haMode,omitempty"`
+	// Internal subnet names and CIDRs used for OVN route injection.
+	InternalSubnets []string `json:"internalSubnets,omitempty"`
+	InternalCIDRs   []string `json:"internalCIDRs,omitempty"`
 	// Static routes for the NAT gateway
 	Routes []Route `json:"routes"`
 	// Disable default EIP assignment
@@ -115,6 +126,20 @@ type VpcNatGatewaySpec struct {
 	Annotations map[string]string `json:"annotations,omitempty"`
 }
 
+type VpcNatGatewayHAMode string
+
+const (
+	VpcNatGatewayHAModeActiveActive VpcNatGatewayHAMode = "ActiveActive"
+	VpcNatGatewayHAModeActiveBackup VpcNatGatewayHAMode = "ActiveBackup"
+)
+
+type VpcNatGatewayBFDConfig struct {
+	Enabled    bool  `json:"enabled"`
+	MinRX      int32 `json:"minRX,omitempty"`
+	MinTX      int32 `json:"minTX,omitempty"`
+	Multiplier int32 `json:"multiplier,omitempty"`
+}
+
 type TCPSynRateLimit struct {
 	// TCP SYN packet rate limit on source IP (e.g. "1000/s", "0" to disable).
 	// If unset or "0", rate limiting on source IP is disabled.
@@ -146,6 +171,49 @@ type VpcBgpSpeaker struct {
 	ExtraArgs             []string        `json:"extraArgs"`
 }
 
+// VpcNatGatewayConntrackSyncConfig configures conntrack state synchronization between
+// NAT gateway replicas. It is only meaningful in HA mode (Replicas > 1): each replica runs a
+// conntrackd sidecar that multicasts its NAT conntrack entries to the other replicas over the
+// gateway subnet, so that a flow NATed by one replica can be handled by any other one.
+//
+// The replicas synchronize their IPv4 TCP, UDP and ICMP entries only, over an IPv4 channel bound
+// to the address of the gateway subnet interface. The gateway translates IPv4 alone, so an IPv6
+// flow crossing it is routed rather than NATed and the replica handling its reply needs no state;
+// entries of any other protocol stay local as well. The gateway subnet therefore has to carry
+// IPv4, dual-stack included.
+//
+// conntrackd is designed for failover rather than for real-time sharing between active replicas:
+// when a reply comes back through a replica that has not yet received the entry, the first reply
+// packet may be dropped. TCP recovers through retransmission, single-packet UDP exchanges may not.
+//
+// Two replicas SNATing to the same EIP can also pick the same source port towards the same
+// destination, in which case the entry of one of them fails to be inserted on the other. The
+// gateways rely on --random-fully to keep such collisions rare; partitioning the source port
+// range between the replicas is left for later.
+type VpcNatGatewayConntrackSyncConfig struct {
+	// Enable conntrack synchronization between the gateway replicas.
+	// Only supported in HA mode (replicas > 1); toggling it recreates the gateway Pods.
+	// +kubebuilder:default=false
+	Enabled bool `json:"enabled"`
+	// IPv4 multicast group used to synchronize conntrack entries, preferably in 239.0.0.0/8.
+	// When empty, a group in 239.0.0.0/8 is derived from the gateway UID so that two gateways
+	// sharing a subnet do not exchange state.
+	// +kubebuilder:validation:Optional
+	MulticastGroup string `json:"multicastGroup,omitempty"`
+	// UDP port used to synchronize conntrack entries.
+	// +kubebuilder:default=3780
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65535
+	Port int32 `json:"port,omitempty"`
+}
+
+type VpcNatGatewayConntrackSyncStatus struct {
+	Enabled        bool   `json:"enabled"`
+	MulticastGroup string `json:"multicastGroup,omitempty"`
+	Port           int32  `json:"port,omitempty"`
+	Ready          bool   `json:"ready"`
+}
+
 // TODO: Consider removing redundant Status fields since statefulset template changes always trigger Pod recreation.
 type VpcNatGatewayStatus struct {
 	QoSPolicy string `json:"qosPolicy" patchStrategy:"merge"`
@@ -165,7 +233,9 @@ type VpcNatGatewayStatus struct {
 	// TCPConnLimit is the current active TCP connlimit value applied to the NAT gateway.
 	TCPConnLimit *int32 `json:"tcpConnLimit,omitempty"`
 	// TCPSynRateLimit is the current active TCP SYN rate limit applied to the NAT gateway.
-	TCPSynRateLimit *TCPSynRateLimit `json:"tcpSynRateLimit,omitempty" patchStrategy:"merge"`
+	TCPSynRateLimit *TCPSynRateLimit                 `json:"tcpSynRateLimit,omitempty" patchStrategy:"merge"`
+	ConntrackSync   VpcNatGatewayConntrackSyncStatus `json:"conntrackSync,omitempty"`
+	ActiveInstance  string                           `json:"activeInstance,omitempty"`
 }
 
 type Route struct {

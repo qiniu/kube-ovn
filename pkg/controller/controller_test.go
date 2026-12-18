@@ -309,6 +309,7 @@ func newFakeControllerWithOptions(t *testing.T, opts *FakeControllerOptions) (*f
 		iptablesSnatRulesLister: iptablesSnatRuleInformer.Lister(),
 		vpcNatGwKeyMutex:        keymutex.NewHashed(0),
 		vpcNatGwExecKeyMutex:    keymutex.NewHashed(0),
+		natGwRoleKeyMutex:       keymutex.NewHashed(0),
 		deletingPodObjMap:       xsync.NewMap[string, *corev1.Pod](),
 		OVNNbClient:             mockOvnClient,
 		OVNSbClient:             mockOvnSbClient,

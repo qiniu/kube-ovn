@@ -31,8 +31,25 @@ import (
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
+func (c *Controller) enqueueNatGatewaysForSubnet(name string) {
+	if c.vpcNatGatewayLister == nil || c.addOrUpdateVpcNatGatewayQueue == nil {
+		return
+	}
+	gws, err := c.vpcNatGatewayLister.List(labels.Everything())
+	if err != nil {
+		klog.Errorf("failed to find NAT gateways referencing subnet %s: %v", name, err)
+		return
+	}
+	for _, gw := range gws {
+		if util.IsNatGwHAMode(gw) && (slices.Contains(gw.Spec.InternalSubnets, name) || gw.Spec.Subnet == name) {
+			c.enqueueAddOrUpdateVpcNatGwByName(gw.Name, "subnet")
+		}
+	}
+}
+
 func (c *Controller) enqueueAddSubnet(obj any) {
 	key := cache.MetaObjectToName(obj.(*kubeovnv1.Subnet)).String()
+	c.enqueueNatGatewaysForSubnet(key)
 	klog.V(3).Infof("enqueue add subnet %s", key)
 	c.addOrUpdateSubnetQueue.Add(key)
 }
@@ -55,6 +72,7 @@ func (c *Controller) enqueueDeleteSubnet(obj any) {
 	}
 
 	klog.V(3).Infof("enqueue delete subnet %s", subnet.Name)
+	c.enqueueNatGatewaysForSubnet(subnet.Name)
 	c.deleteSubnetQueue.Add(subnet)
 }
 
@@ -82,6 +100,10 @@ func (c *Controller) enqueueUpdateSubnet(oldObj, newObj any) {
 	oldSubnet := oldObj.(*kubeovnv1.Subnet)
 	newSubnet := newObj.(*kubeovnv1.Subnet)
 	key := cache.MetaObjectToName(newSubnet).String()
+
+	if oldSubnet.Spec.CIDRBlock != newSubnet.Spec.CIDRBlock || !oldSubnet.DeletionTimestamp.Equal(newSubnet.DeletionTimestamp) {
+		c.enqueueNatGatewaysForSubnet(key)
+	}
 
 	if readyToRemoveFinalizer(newSubnet) {
 		klog.Infof("enqueue update subnet %s triggered by ready to remove finalizer", key)

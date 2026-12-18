@@ -156,8 +156,10 @@ type Controller struct {
 	updateVpcDnatQueue            workqueue.TypedRateLimitingInterface[string]
 	updateVpcSnatQueue            workqueue.TypedRateLimitingInterface[string]
 	updateVpcSubnetQueue          workqueue.TypedRateLimitingInterface[string]
+	natGwServiceReplayMutex       sync.Mutex
 	vpcNatGwKeyMutex              keymutex.KeyMutex
 	vpcNatGwExecKeyMutex          keymutex.KeyMutex
+	natGwRoleKeyMutex             keymutex.KeyMutex
 	// execRulesInPod runs one gateway-script command in one Pod of a resolved gateway (see
 	// execNatGwRulesInPods). Tests substitute it to observe what a reconciler programs without a
 	// kubelet; nil uses execNatGwRules.
@@ -553,6 +555,7 @@ func Run(ctx context.Context, config *Configuration) {
 		updateVpcSubnetQueue:             newTypedRateLimitingQueue("UpdateVpcSubnet", custCrdRateLimiter),
 		vpcNatGwKeyMutex:                 keymutex.NewHashed(numKeyLocks),
 		vpcNatGwExecKeyMutex:             keymutex.NewHashed(numKeyLocks),
+		natGwRoleKeyMutex:                keymutex.NewHashed(numKeyLocks),
 		vpcEgressGatewayLister:           vpcEgressGatewayInformer.Lister(),
 		vpcEgressGatewaySynced:           vpcEgressGatewayInformer.Informer().HasSynced,
 		addOrUpdateVpcEgressGatewayQueue: newTypedRateLimitingQueue("AddOrUpdateVpcEgressGateway", custCrdRateLimiter),
@@ -1548,6 +1551,12 @@ func (c *Controller) startWorkers(ctx context.Context) {
 
 		// maintain l3 ha about the vpc external lrp binding to the gw chassis
 		c.OVNNbClient.MonitorBFD()
+	}
+	// fail ActiveBackup NAT gateways over as soon as BFD detects the failure of their active replica
+	if notifier, ok := c.OVNNbClient.(interface{ OnNatGwBFDStatusChange(func(string)) }); ok {
+		notifier.OnNatGwBFDStatusChange(func(gateway string) {
+			c.enqueueAddOrUpdateVpcNatGwByName(gateway, "bfd-status-change")
+		})
 	}
 	// TODO: we should merge these two vpc nat config into one config and resync them together
 	go wait.Until(func() {

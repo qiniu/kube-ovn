@@ -280,6 +280,8 @@ func (c *Controller) emitNatGwLanVipAffinityMerges(gwName string, merges []lanVi
 // or not the feature is enabled: with the flag off the desired set is empty and the sync
 // wipes the leftover partition, which is what lets a flipped flag strand nothing.
 func (c *Controller) handleSyncNatGwLanVip(gwName string) error {
+	c.natGwServiceReplayMutex.Lock()
+	defer c.natGwServiceReplayMutex.Unlock()
 	klog.Infof("sync lanIP vip identities of nat gw %s", gwName)
 	gw, err := c.vpcNatGatewayLister.Get(gwName)
 	if err != nil {

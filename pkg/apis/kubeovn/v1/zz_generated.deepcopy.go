@@ -2882,6 +2882,14 @@ func (in *VpcNatGatewaySpec) DeepCopyInto(out *VpcNatGatewaySpec) {
 		*out = make([]string, len(*in))
 		copy(*out, *in)
 	}
+	if in.InternalSubnets != nil {
+		in, out := &in.InternalSubnets, &out.InternalSubnets
+		*out = append([]string(nil), *in...)
+	}
+	if in.InternalCIDRs != nil {
+		in, out := &in.InternalCIDRs, &out.InternalCIDRs
+		*out = append([]string(nil), *in...)
+	}
 	if in.Selector != nil {
 		in, out := &in.Selector, &out.Selector
 		*out = make([]string, len(*in))
@@ -2967,6 +2975,7 @@ func (in *VpcNatGatewayStatus) DeepCopyInto(out *VpcNatGatewayStatus) {
 		*out = new(TCPSynRateLimit)
 		**out = **in
 	}
+	out.ConntrackSync = in.ConntrackSync
 	return
 }
 
