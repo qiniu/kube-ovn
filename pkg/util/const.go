@@ -39,6 +39,7 @@ const (
 	// from). A Service without it is not handled.
 	VpcNatGatewayAnnotation                 = "ovn.kubernetes.io/vpc_nat_gw"
 	VpcNatGatewayInitAnnotation             = "ovn.kubernetes.io/vpc_nat_gw_init"
+	VpcNatGatewayExternalReadyAnnotation    = "ovn.kubernetes.io/vpc_nat_gw_external_ready"
 	VpcNatGatewayContainerRestartAnnotation = "ovn.kubernetes.io/vpc_nat_gw_container_restarted"
 	VpcNatGatewayActivatedAnnotation        = "ovn.kubernetes.io/vpc_nat_gw_activated"
 	// VpcNatGatewayExternalAttachmentModeAnnotation is written by the controller on the NAT gateway Pod

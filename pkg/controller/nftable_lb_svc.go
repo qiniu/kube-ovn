@@ -306,6 +306,11 @@ func (c *Controller) handleAddOrUpdateGwNftableLbService(key string) error {
 	if !natGw.DeletionTimestamp.IsZero() {
 		return c.cleanupNftableLbService(cachedSvc, namespace, name)
 	}
+	isStatelessLB, err := c.isStatelessNatGateway(gwName)
+	if err != nil {
+		klog.Errorf("failed to check stateless dataplane for LB service %s on gateway %s: %v", key, gwName, err)
+		return err
+	}
 
 	// The internal VIP is what a ClusterIP Service is served through, and what a LoadBalancer
 	// Service is served through from inside its VPC. An IPv6-only ClusterIP has no share DNAT
@@ -448,11 +453,25 @@ func (c *Controller) handleAddOrUpdateGwNftableLbService(key string) error {
 	if err != nil {
 		return err
 	}
-	if err = c.programNftableLbServiceDirect(cachedSvc, natGw.Name, eipIP, desired, ledger); err != nil {
+	if isStatelessLB {
+		if err = c.patchNatGwServiceReturnNextHops(gwName, key, nil); err != nil {
+			klog.Errorf("failed to clear return next hops before updating LB service %s on gateway %s: %v", key, gwName, err)
+			return err
+		}
+	}
+	var programmedPods []*v1.Pod
+	programmedPods, err = c.programNftableLbServiceDirect(cachedSvc, natGw.Name, eipIP, desired, ledger)
+	if err != nil {
 		return err
 	}
 	if err = c.settleNftableLbRecords(eipIP, gwName, desired, append(slices.Clone(existing), evidence...), live, retiring); err != nil {
 		return err
+	}
+	if serveEIP && isStatelessLB {
+		if err = c.patchNatGwServiceReturnNextHops(gwName, key, natGwReturnNextHops(natGw, programmedPods)); err != nil {
+			klog.Errorf("failed to publish return next hops for LB service %s on gateway %s: %v", key, gwName, err)
+			return err
+		}
 	}
 
 	// The Service already programmed the gateway, so record status is not a handoff condition.
@@ -670,36 +689,36 @@ func (c *Controller) programNftableLbServiceIdentities(gateway, eipIP string, po
 // tear down itself.
 func (c *Controller) programNftableLbServiceDirect(svc *v1.Service, gateway, eipIP string,
 	desired map[string]*kubeovnv1.IptablesDnatRule, ledger []*kubeovnv1.IptablesDnatRule,
-) error {
+) ([]*v1.Pod, error) {
 	pods, err := c.getNatGwPods(gateway, c.natGwNamespaceByName(gateway), false)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	protected, err := c.nftableLbClaimedIdentities(gateway, svc.Namespace+"/"+svc.Name)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	identities := sortedNftableLbIdentities(desired, eipIP)
 	if err = c.programNftableLbServiceIdentities(gateway, eipIP, pods, identities, ledger, protected); err != nil {
-		return fmt.Errorf("failed to program share dnat identities of service %s/%s: %w", svc.Namespace, svc.Name, err)
+		return nil, fmt.Errorf("failed to program share dnat identities of service %s/%s: %w", svc.Namespace, svc.Name, err)
 	}
 
 	owner := svc.Namespace + "/" + svc.Name
 	desiredVipRoutes, clusterIPs, err := c.desiredNatGwVipStateForService(gateway, nil, owner, desired, eipIP)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err = c.execNatGwRulesInPods(pods, natGwVipAddrSync, clusterIPs); err != nil {
-		return fmt.Errorf("failed to sync cluster VIPs of service %s/%s: %w", svc.Namespace, svc.Name, err)
+		return nil, fmt.Errorf("failed to sync cluster VIPs of service %s/%s: %w", svc.Namespace, svc.Name, err)
 	}
 	// The state was computed above for the address sync; reconcile the routes with it instead of
 	// scanning the DNAT lister a second time.
 	if err = c.applyNatGwVipStateForService(gateway, desiredVipRoutes); err != nil {
-		return fmt.Errorf("failed to sync VIP routes of service %s/%s: %w", svc.Namespace, svc.Name, err)
+		return nil, fmt.Errorf("failed to sync VIP routes of service %s/%s: %w", svc.Namespace, svc.Name, err)
 	}
-	return nil
+	return pods, nil
 }
 
 func (c *Controller) existingNftableLbSvcRules(namespace, name string) ([]*kubeovnv1.IptablesDnatRule, error) {
@@ -962,6 +981,75 @@ func (c *Controller) setNftableLbRecordStatus(record *kubeovnv1.IptablesDnatRule
 	return err
 }
 
+func natGwReturnNextHops(gw *kubeovnv1.VpcNatGateway, pods []*v1.Pod) []string {
+	nextHops := make(map[string]struct{})
+	if gw == nil || !gw.DeletionTimestamp.IsZero() {
+		return nil
+	}
+	for _, pod := range pods {
+		if pod.Status.Phase != v1.PodRunning || pod.DeletionTimestamp != nil || natGwPodPendingInit(pod) {
+			continue
+		}
+		ready := false
+		for _, condition := range pod.Status.Conditions {
+			if condition.Type == v1.PodReady && condition.Status == v1.ConditionTrue {
+				ready = true
+				break
+			}
+		}
+		if !ready {
+			continue
+		}
+		if util.IsNatGwRoutedVethMode(pod.Annotations) && pod.Annotations[util.VpcNatGatewayExternalReadyAnnotation] != "true" {
+			continue
+		}
+		for _, podIP := range pod.Status.PodIPs {
+			if util.CheckProtocol(podIP.IP) == kubeovnv1.ProtocolIPv4 {
+				nextHops[podIP.IP] = struct{}{}
+				break
+			}
+		}
+	}
+	addresses := make([]string, 0, len(nextHops))
+	for address := range nextHops {
+		addresses = append(addresses, address)
+	}
+	slices.Sort(addresses)
+	return addresses
+}
+
+func (c *Controller) patchNatGwServiceReturnNextHops(gateway, service string, addresses []string) error {
+	client := c.config.KubeOvnClient.KubeovnV1().VpcNatGateways()
+	gw, err := client.Get(context.Background(), gateway, metav1.GetOptions{})
+	if err != nil {
+		klog.Errorf("failed to get gateway %s to update return next hops for service %s: %v", gateway, service, err)
+		return err
+	}
+
+	updated := gw.DeepCopy()
+	entries := make([]kubeovnv1.VpcNatGatewayReturnNextHop, 0, len(updated.Status.ReturnNextHops)+1)
+	for _, entry := range updated.Status.ReturnNextHops {
+		if entry.Service != service {
+			entries = append(entries, entry)
+		}
+	}
+	if len(addresses) > 0 {
+		entries = append(entries, kubeovnv1.VpcNatGatewayReturnNextHop{Service: service, Addresses: slices.Clone(addresses)})
+	}
+	slices.SortFunc(entries, func(a, b kubeovnv1.VpcNatGatewayReturnNextHop) int {
+		return strings.Compare(a.Service, b.Service)
+	})
+	if reflect.DeepEqual(gw.Status.ReturnNextHops, entries) {
+		return nil
+	}
+	updated.Status.ReturnNextHops = entries
+	if _, err = client.UpdateStatus(context.Background(), updated, metav1.UpdateOptions{}); err != nil {
+		klog.Errorf("failed to update return next hops for LB service %s on gateway %s: %v", service, gateway, err)
+		return err
+	}
+	return nil
+}
+
 func (c *Controller) ensureServiceControllerFinalizer(svc *v1.Service) (bool, error) {
 	if slices.Contains(svc.Finalizers, util.KubeOVNControllerFinalizer) {
 		return false, nil
@@ -1218,6 +1306,13 @@ func (c *Controller) cleanupNftableLbService(svc *v1.Service, namespace, name st
 			byGateway[gw] = append(byGateway[gw], c.nftableLbSvcTeardownLedger(svc)...)
 		}
 	}
+	if svc != nil {
+		if gw := nftableLbSvcGateway(svc); gw != "" {
+			if _, exists := byGateway[gw]; !exists {
+				byGateway[gw] = nil
+			}
+		}
+	}
 	for gw, ledger := range byGateway {
 		gone, err := c.natGwDataPlaneGone(gw)
 		if err != nil {
@@ -1225,6 +1320,9 @@ func (c *Controller) cleanupNftableLbService(svc *v1.Service, namespace, name st
 		}
 		if gone {
 			continue
+		}
+		if err := c.patchNatGwServiceReturnNextHops(gw, namespace+"/"+name, nil); err != nil {
+			return err
 		}
 		pods, err := c.getNatGwPods(gw, c.natGwNamespaceByName(gw), false)
 		if err != nil {

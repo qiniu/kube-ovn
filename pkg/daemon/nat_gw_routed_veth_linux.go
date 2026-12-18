@@ -216,6 +216,7 @@ func (c *Controller) reconcileRoutedVethPods() {
 			continue
 		}
 		if !util.IsNatGwRoutedVethMode(pod.Annotations) {
+			c.setRoutedVethPodExternalReady(pod, false)
 			continue
 		}
 		natGwName := pod.Labels[util.VpcNatGatewayNameLabel]
@@ -229,9 +230,11 @@ func (c *Controller) reconcileRoutedVethPods() {
 		routes, err := c.reconcileRoutedVethPod(pod, gwEIPs)
 		if err != nil {
 			klog.Errorf("routed-veth: failed to reconcile pod %s/%s (gw=%s): %v", pod.Namespace, pod.Name, natGwName, err)
+			c.setRoutedVethPodExternalReady(pod, false)
 			hadTransientError = true
 			continue
 		}
+		c.setRoutedVethPodExternalReady(pod, true)
 		for _, rk := range routes {
 			desiredMainRoutes[rk] = struct{}{}
 		}
@@ -242,6 +245,16 @@ func (c *Controller) reconcileRoutedVethPods() {
 	}
 
 	cleanupStaleRoutedVethMainRoutes(desiredMainRoutes, drainingRoutes)
+}
+
+func (c *Controller) setRoutedVethPodExternalReady(pod *corev1.Pod, ready bool) {
+	if pod.Annotations[util.VpcNatGatewayExternalReadyAnnotation] == strconv.FormatBool(ready) {
+		return
+	}
+	patch := util.KVPatch{util.VpcNatGatewayExternalReadyAnnotation: strconv.FormatBool(ready)}
+	if err := util.PatchAnnotations(c.config.KubeClient.CoreV1().Pods(pod.Namespace), pod.Name, patch); err != nil {
+		klog.Errorf("routed-veth: failed to set external readiness for pod %s/%s to %t: %v", pod.Namespace, pod.Name, ready, err)
+	}
 }
 
 func resolveMacvlanSubnetRoutedVethConfig(subnet *kubeovnv1.Subnet) (*routedVethSubnetConfig, bool, error) {

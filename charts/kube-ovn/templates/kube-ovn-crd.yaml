@@ -202,6 +202,21 @@ spec:
             status:
               type: object
               properties:
+                returnNextHops:
+                  type: array
+                  description: Ready gateway LAN addresses for stateless public LB Services.
+                  items:
+                    type: object
+                    required:
+                      - service
+                      - addresses
+                    properties:
+                      service:
+                        type: string
+                      addresses:
+                        type: array
+                        items:
+                          type: string
                 externalSubnets:
                   items:
                     type: string

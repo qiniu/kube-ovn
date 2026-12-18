@@ -148,7 +148,9 @@ type VpcBgpSpeaker struct {
 
 // TODO: Consider removing redundant Status fields since statefulset template changes always trigger Pod recreation.
 type VpcNatGatewayStatus struct {
-	QoSPolicy string `json:"qosPolicy" patchStrategy:"merge"`
+	// ReturnNextHops lists gateway LAN addresses ready to return traffic for a stateless public LB Service.
+	ReturnNextHops []VpcNatGatewayReturnNextHop `json:"returnNextHops,omitempty"`
+	QoSPolicy      string                       `json:"qosPolicy" patchStrategy:"merge"`
 	// HairpinSNAT is the state of the lanIP fallback currently programmed on the gateway Pod,
 	// "enable" or "disable" (see Spec.EnableLanIPAsHairpinSNAT), or "unsupported" when that Pod
 	// runs a gateway script that cannot switch it, in which case the Spec field only takes
@@ -166,6 +168,11 @@ type VpcNatGatewayStatus struct {
 	TCPConnLimit *int32 `json:"tcpConnLimit,omitempty"`
 	// TCPSynRateLimit is the current active TCP SYN rate limit applied to the NAT gateway.
 	TCPSynRateLimit *TCPSynRateLimit `json:"tcpSynRateLimit,omitempty" patchStrategy:"merge"`
+}
+
+type VpcNatGatewayReturnNextHop struct {
+	Service   string   `json:"service"`
+	Addresses []string `json:"addresses"`
 }
 
 type Route struct {

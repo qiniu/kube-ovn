@@ -1003,6 +1003,54 @@ func Test_natGwVipRouteNextHops_pendingInit(t *testing.T) {
 		"an instance that is not initialized yet has no share DNAT identity to serve the VIP")
 }
 
+func Test_natGwReturnNextHopsRequiresInitializedAndExternallyReadyPod(t *testing.T) {
+	t.Parallel()
+
+	gw := &kubeovnv1.VpcNatGateway{ObjectMeta: metav1.ObjectMeta{Name: "gw0"}}
+	pods := gatewayPodsOnNodes("gw0", map[string]string{"node0": "10.0.7.254", "node1": "10.0.7.253"})
+	pods[0].Annotations[util.VpcNatGatewayExternalAttachmentModeAnnotation] = util.NatGwExternalAttachmentModeRoutedVeth
+
+	got := natGwReturnNextHops(gw, pods)
+	require.Equal(t, []string{"10.0.7.253"}, got)
+
+	pods[0].Annotations[util.VpcNatGatewayExternalReadyAnnotation] = "true"
+	got = natGwReturnNextHops(gw, pods)
+	require.Equal(t, []string{"10.0.7.253", "10.0.7.254"}, got)
+
+	pods[1].DeletionTimestamp = &metav1.Time{}
+	got = natGwReturnNextHops(gw, pods)
+	require.Equal(t, []string{"10.0.7.254"}, got)
+}
+
+func Test_patchNatGwServiceReturnNextHopsPreservesOtherServices(t *testing.T) {
+	t.Parallel()
+
+	gw := &kubeovnv1.VpcNatGateway{
+		ObjectMeta: metav1.ObjectMeta{Name: "gw0"},
+		Status: kubeovnv1.VpcNatGatewayStatus{ReturnNextHops: []kubeovnv1.VpcNatGatewayReturnNextHop{
+			{Service: "default/other", Addresses: []string{"10.0.0.3"}},
+		}},
+	}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{VpcNatGateways: []*kubeovnv1.VpcNatGateway{gw}})
+	require.NoError(t, err)
+	c := fc.fakeController
+
+	require.NoError(t, c.patchNatGwServiceReturnNextHops("gw0", "default/web", []string{"10.0.0.2"}))
+	gw, err = c.config.KubeOvnClient.KubeovnV1().VpcNatGateways().Get(context.Background(), "gw0", metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, []kubeovnv1.VpcNatGatewayReturnNextHop{
+		{Service: "default/other", Addresses: []string{"10.0.0.3"}},
+		{Service: "default/web", Addresses: []string{"10.0.0.2"}},
+	}, gw.Status.ReturnNextHops)
+
+	require.NoError(t, c.patchNatGwServiceReturnNextHops("gw0", "default/web", nil))
+	gw, err = c.config.KubeOvnClient.KubeovnV1().VpcNatGateways().Get(context.Background(), "gw0", metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, []kubeovnv1.VpcNatGatewayReturnNextHop{
+		{Service: "default/other", Addresses: []string{"10.0.0.3"}},
+	}, gw.Status.ReturnNextHops)
+}
+
 // gatewayPods returns a ready, initialized NAT gateway instance as the VIP routes' next hop. The
 // init annotation is what tells the controller the instance's chains and identities are programmed;
 // without it the instance is not a next hop (see natGwVipRouteNextHops).
