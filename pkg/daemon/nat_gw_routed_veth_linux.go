@@ -30,20 +30,20 @@ const (
 	// routes managed by routed-veth so stateless reconciliation never touches manual rules.
 	routedVethNetlinkProtocol = 198
 
-	// Policy rule priority constants for routed-veth WAN tables (e.g. bond0.2000..2009).
-	routedVethRulePriorityBase      = 10000
+	// 表 2000～2009 各占两个连续优先级，12000～12019 专供这十张 WAN 表使用。
+	routedVethRulePriorityBase      = 12000
 	routedVethRulePriorityVlanBase  = 2000
 	routedVethRulePriorityRange     = 10
 	routedVethLinuxMainRulePriority = 32766
 )
 
 type routedVethSubnetConfig struct {
-	subnetName string
-	cidr       *net.IPNet
-	device     string
-	gateway    net.IP
-	table      int
-	priority   int
+	subnetName   string
+	cidr         *net.IPNet
+	device       string
+	gateway      net.IP
+	table        int
+	mainPriority int
 }
 
 type routedVethRuleKey struct {
@@ -153,8 +153,8 @@ func (c *Controller) reconcileRoutedVethSubnets() {
 			gw:      cfg.gateway.String(),
 		}] = newRoutedVethDefaultRoute(wanLink.Attrs().Index, cfg)
 
-		suppressRule := newRoutedVethSuppressMainRule(cfg.cidr, cfg.priority-1)
-		tableRule := newRoutedVethSubnetRule(cfg.cidr, cfg.table, cfg.priority)
+		suppressRule := newRoutedVethSuppressMainRule(cfg.cidr, cfg.mainPriority)
+		tableRule := newRoutedVethSubnetRule(cfg.cidr, cfg.table, cfg.mainPriority+1)
 		for _, rule := range []*netlink.Rule{suppressRule, tableRule} {
 			if err := ensureRoutedVethRule(rule); err != nil {
 				klog.Errorf("routed-veth: failed to ensure policy rule for subnet %s (src=%s, table=%d, pref=%d): %v",
@@ -170,6 +170,7 @@ func (c *Controller) reconcileRoutedVethSubnets() {
 		return
 	}
 
+	// 新规则全部安装成功后，再按 proto 198 回收旧优先级规则；手工规则由宿主机维护。
 	cleanupStaleRoutedVethSubnetState(desiredRules, desiredRoutes)
 }
 
@@ -277,12 +278,12 @@ func resolveMacvlanSubnetRoutedVethConfig(subnet *kubeovnv1.Subnet) (*routedVeth
 	}
 
 	return &routedVethSubnetConfig{
-		subnetName: subnet.Name,
-		cidr:       cidr,
-		device:     device,
-		gateway:    gwIP,
-		table:      table,
-		priority:   routedVethRulePriority(table),
+		subnetName:   subnet.Name,
+		cidr:         cidr,
+		device:       device,
+		gateway:      gwIP,
+		table:        table,
+		mainPriority: routedVethMainRulePriority(table),
 	}, true, nil
 }
 
@@ -311,14 +312,19 @@ func extractIPv4Gateway(gateway string) net.IP {
 	return nil
 }
 
-func routedVethRulePriority(table int) int {
+// routedVethMainRulePriority 返回一对规则中的第一个优先级：先查 main 表中的 /32 路由，
+// 再用相邻的下一个优先级查 WAN 表。例如表 2000 使用 12000、12001，表 2001 使用 12002、12003。
+func routedVethMainRulePriority(table int) int {
+	const rulesPerTable = 2
 	if table >= routedVethRulePriorityVlanBase && table < routedVethRulePriorityVlanBase+routedVethRulePriorityRange {
-		return routedVethRulePriorityBase + table
+		return routedVethRulePriorityBase + (table-routedVethRulePriorityVlanBase)*rulesPerTable
 	}
-	if table+routedVethRulePriorityBase < routedVethLinuxMainRulePriority {
-		return routedVethRulePriorityBase + table
-	}
-	return routedVethRulePriorityBase + routedVethRulePriorityVlanBase + (table % routedVethRulePriorityRange)
+
+	// 自定义表使用 12020～32765，两个优先级都排在系统的 main 规则（32766）之前。
+	// 表号范围大于可用号段，按表号循环分配；复用同一对优先级时，仍按源 CIDR 匹配。
+	const customBase = routedVethRulePriorityBase + routedVethRulePriorityRange*rulesPerTable
+	const customPairs = (routedVethLinuxMainRulePriority - customBase) / rulesPerTable
+	return customBase + ((table-1)%customPairs)*rulesPerTable
 }
 
 func inferPodEth0Provider(pod *corev1.Pod) string {

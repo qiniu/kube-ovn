@@ -63,15 +63,19 @@ func TestRoutedVethRulePriority(t *testing.T) {
 		want  int
 	}{
 		{table: 2000, want: 12000},
-		{table: 2001, want: 12001},
-		{table: 2002, want: 12002},
-		{table: 100, want: 10100},
-		{table: 50000, want: 12000},
-		{table: 50003, want: 12003},
+		{table: 2001, want: 12002},
+		{table: 2002, want: 12004},
+		{table: 2009, want: 12018},
+		{table: 1, want: 12020},
+		{table: 100, want: 12218},
+		{table: 10373, want: 32764},
+		{table: 10374, want: 12020},
+		{table: 50000, want: 29034},
+		{table: 50003, want: 29040},
 	}
 	for _, tc := range cases {
-		if got := routedVethRulePriority(tc.table); got != tc.want {
-			t.Fatalf("routedVethRulePriority(%d) = %d, want %d", tc.table, got, tc.want)
+		if got := routedVethMainRulePriority(tc.table); got != tc.want {
+			t.Fatalf("routedVethMainRulePriority(%d) = %d, want %d", tc.table, got, tc.want)
 		}
 	}
 }
@@ -80,7 +84,8 @@ func TestResolveMacvlanSubnetRoutedVethConfig(t *testing.T) {
 	t.Run("macvlan vlan subinterface derives device, gateway, cidr and table", func(t *testing.T) {
 		subnet := &kubeovnv1.Subnet{
 			ObjectMeta: metav1.ObjectMeta{
-				Name: "ext-vlan2000",
+				Name:   "ext-vlan2000",
+				Labels: map[string]string{util.NadMacvlanTypeLabel: "true"},
 				Annotations: map[string]string{
 					util.NadMacvlanMasterAnnotation: "bond0.2000",
 				},
@@ -98,7 +103,7 @@ func TestResolveMacvlanSubnetRoutedVethConfig(t *testing.T) {
 		assert.Equal(t, "198.51.100.0/24", cfg.cidr.String())
 		assert.Equal(t, "198.51.100.1", cfg.gateway.String())
 		assert.Equal(t, 2000, cfg.table)
-		assert.Equal(t, 12000, cfg.priority)
+		assert.Equal(t, 12000, cfg.mainPriority)
 	})
 
 	t.Run("explicit wan table overrides vlan suffix", func(t *testing.T) {
@@ -119,7 +124,7 @@ func TestResolveMacvlanSubnetRoutedVethConfig(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, managed)
 		assert.Equal(t, 2050, cfg.table)
-		assert.Equal(t, 12050, cfg.priority)
+		assert.Equal(t, 16118, cfg.mainPriority)
 	})
 
 	t.Run("non-macvlan subnet is ignored", func(t *testing.T) {
@@ -175,18 +180,19 @@ func TestRoutedVethStatelessSubnetNetns(t *testing.T) {
 		}
 		require.NoError(t, netlink.LinkSetUp(wanLink))
 
-		// Manual rule & foreign default route in table 20173 must never be touched.
+		// 手工规则与旧前置规则使用同一优先级，用于验证清理时会检查协议号。
 		manualRule := netlink.NewRule()
 		manualRule.Family = netlink.FAMILY_V4
 		manualRule.Src = &net.IPNet{IP: net.ParseIP("117.149.249.75"), Mask: net.CIDRMask(32, 32)}
 		manualRule.Table = 20173
-		manualRule.Priority = 20173
+		manualRule.Priority = 11999
 		require.NoError(t, netlink.RuleAdd(manualRule))
 
 		subnetIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 		extSubnet := &kubeovnv1.Subnet{
 			ObjectMeta: metav1.ObjectMeta{
-				Name: "ext-vlan2000",
+				Name:   "ext-vlan2000",
+				Labels: map[string]string{util.NadMacvlanTypeLabel: "true"},
 				Annotations: map[string]string{
 					util.NadMacvlanMasterAnnotation: "bond0.2000",
 				},
@@ -203,14 +209,23 @@ func TestRoutedVethStatelessSubnetNetns(t *testing.T) {
 			subnetsLister: kubeovnlister.NewSubnetLister(subnetIndexer),
 		}
 
-		// 1. Reconcile creates suppress_prefixlength=0 rule, CIDR rule, and table 2000 default route.
+		// 模拟从旧版本升级：网卡带有本机地址，内核已有旧的 11999/12000 规则。
+		addr, err := netlink.ParseAddr("198.51.100.2/24")
+		require.NoError(t, err)
+		require.NoError(t, netlink.AddrAdd(wanLink, addr))
+		_, cidr, err := net.ParseCIDR(extSubnet.Spec.CIDRBlock)
+		require.NoError(t, err)
+		require.NoError(t, netlink.RuleAdd(newRoutedVethSuppressMainRule(cidr, 11999)))
+		require.NoError(t, netlink.RuleAdd(newRoutedVethSubnetRule(cidr, 2000, 12000)))
 		c.reconcileRoutedVethSubnets()
 
 		rules, err := netlink.RuleList(netlink.FAMILY_V4)
 		require.NoError(t, err)
-		assert.True(t, hasRule(rules, "198.51.100.0/24", "198.51.100.0/24", unix.RT_TABLE_MAIN, 11999, 31, routedVethNetlinkProtocol))
-		assert.True(t, hasRule(rules, "198.51.100.0/24", "", 2000, 12000, -1, routedVethNetlinkProtocol))
-		assert.True(t, hasRule(rules, "117.149.249.75/32", "", 20173, 20173, -1, unix.RTPROT_UNSPEC))
+		assert.False(t, hasRule(rules, cidr.String(), cidr.String(), unix.RT_TABLE_MAIN, 11999, 31, routedVethNetlinkProtocol))
+		assert.False(t, hasRule(rules, cidr.String(), "", 2000, 12000, -1, routedVethNetlinkProtocol))
+		assert.True(t, hasRule(rules, "198.51.100.0/24", "198.51.100.0/24", unix.RT_TABLE_MAIN, 12000, 31, routedVethNetlinkProtocol))
+		assert.True(t, hasRule(rules, "198.51.100.0/24", "", 2000, 12001, -1, routedVethNetlinkProtocol))
+		assert.True(t, hasRule(rules, "117.149.249.75/32", "", 20173, 11999, -1, unix.RTPROT_UNSPEC))
 
 		routes2000, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Table: 2000}, netlink.RT_FILTER_TABLE)
 		require.NoError(t, err)
@@ -218,15 +233,15 @@ func TestRoutedVethStatelessSubnetNetns(t *testing.T) {
 		assert.Equal(t, "198.51.100.1", routes2000[0].Gw.String())
 		assert.Equal(t, netlink.RouteProtocol(routedVethNetlinkProtocol), routes2000[0].Protocol)
 
-		// 2. Deleting subnet statelessly removes proto 198 rules and default route, preserving manual rule.
+		// 删除子网后回收新规则和默认路由，同优先级的手工规则继续保留。
 		require.NoError(t, subnetIndexer.Delete(extSubnet))
 		c.reconcileRoutedVethSubnets()
 
 		rulesAfter, err := netlink.RuleList(netlink.FAMILY_V4)
 		require.NoError(t, err)
-		assert.False(t, hasRule(rulesAfter, "198.51.100.0/24", "198.51.100.0/24", unix.RT_TABLE_MAIN, 11999, 31, routedVethNetlinkProtocol))
-		assert.False(t, hasRule(rulesAfter, "198.51.100.0/24", "", 2000, 12000, -1, routedVethNetlinkProtocol))
-		assert.True(t, hasRule(rulesAfter, "117.149.249.75/32", "", 20173, 20173, -1, unix.RTPROT_UNSPEC))
+		assert.False(t, hasRule(rulesAfter, "198.51.100.0/24", "198.51.100.0/24", unix.RT_TABLE_MAIN, 12000, 31, routedVethNetlinkProtocol))
+		assert.False(t, hasRule(rulesAfter, "198.51.100.0/24", "", 2000, 12001, -1, routedVethNetlinkProtocol))
+		assert.True(t, hasRule(rulesAfter, "117.149.249.75/32", "", 20173, 11999, -1, unix.RTPROT_UNSPEC))
 
 		routes2000After, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Table: 2000}, netlink.RT_FILTER_TABLE)
 		require.NoError(t, err)
