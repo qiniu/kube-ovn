@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
@@ -378,6 +379,7 @@ func TestPortBackedPodDoesNotDependOnDefaultSubnetAvailability(t *testing.T) {
 			UID:       "port-only-pod-uid",
 			Annotations: map[string]string{
 				util.PortAnnotation: portName,
+				fmt.Sprintf(util.PortVipAnnotationTemplate, util.OvnProvider): "10.0.0.99",
 			},
 		},
 		Spec: corev1.PodSpec{NodeName: "node-1"},
