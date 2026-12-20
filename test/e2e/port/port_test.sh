@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end test of the Port CRD against a live cluster: independent IPAM
-# allocation, one-to-one OVN LSP programming, restart recovery, IPAM reuse, and
-# cleanup ordered as LSP -> IPAM -> finalizer.
+# allocation, Pod NIC redirection to a Port, one-to-one OVN LSP programming,
+# restart recovery, IPAM reuse, and cleanup ordered as LSP -> IPAM -> finalizer.
 #
 # Preconditions:
 #   - the ports.kubeovn.io CRD is installed
@@ -23,9 +23,12 @@ REUSE_PORT=${REUSE_PORT:-port-e2e-reuse}
 POOL_PORT=${POOL_PORT:-port-e2e-pool-ip}
 GATEWAY_PORT=${GATEWAY_PORT:-port-e2e-gateway}
 CONFLICT_PORT=${CONFLICT_PORT:-port-e2e-conflict-ip}
+PORT_POD_PORT=${PORT_POD_PORT:-port-e2e-pod-port}
 POD=${POD:-port-e2e-pod}
 CONFLICT_POD=${CONFLICT_POD:-port-e2e-conflict-pod}
 CONFLICT_POD_PORT=${CONFLICT_POD_PORT:-$CONFLICT_POD.$NS}
+PORT_POD=${PORT_POD:-port-e2e-port-pod}
+PORT_POD_2=${PORT_POD_2:-port-e2e-port-pod-2}
 STATIC_IP=${STATIC_IP:-10.80.0.10}
 STATIC_MAC=${STATIC_MAC:-02:00:00:00:00:aa}
 TIMEOUT=${TIMEOUT:-120}
@@ -35,8 +38,8 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 step() { echo "== $*"; }
 
 cleanup() {
-  kubectl delete port "$INVALID_PORT" "$DYNAMIC_PORT" "$STATIC_PORT" "$REUSE_PORT" "$POOL_PORT" "$GATEWAY_PORT" "$CONFLICT_PORT" "$CONFLICT_POD_PORT" --ignore-not-found --timeout=60s >/dev/null 2>&1 || true
-  kubectl delete pod "$POD" "$CONFLICT_POD" -n "$NS" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  kubectl delete pod "$POD" "$CONFLICT_POD" "$PORT_POD" "$PORT_POD_2" -n "$NS" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  kubectl delete port "$INVALID_PORT" "$DYNAMIC_PORT" "$STATIC_PORT" "$REUSE_PORT" "$POOL_PORT" "$GATEWAY_PORT" "$CONFLICT_PORT" "$CONFLICT_POD_PORT" "$PORT_POD_PORT" --ignore-not-found --timeout=60s >/dev/null 2>&1 || true
   kubectl delete ippool "$POOL" --ignore-not-found --timeout=60s >/dev/null 2>&1 || true
   kubectl delete ns "$NS" --ignore-not-found --timeout=60s >/dev/null 2>&1 || true
   kubectl delete subnet "$SUBNET" --ignore-not-found --timeout=60s >/dev/null 2>&1 || true
@@ -74,12 +77,21 @@ portReady() {
 portError() { [ "$(kubectl get port "$1" -o jsonpath='{.status.phase}' 2>/dev/null)" = "Error" ]; }
 portGone() { ! kubectl get port "$1" >/dev/null 2>&1; }
 podGone() { ! kubectl get pod "$1" -n "$NS" >/dev/null 2>&1; }
+podRunning() { [ "$(kubectl get pod "$1" -n "$NS" -o jsonpath='{.status.phase}' 2>/dev/null)" = "Running" ]; }
+portBoundPodName() { kubectl get port "$1" -o jsonpath='{.status.boundPod.name}' 2>/dev/null; }
+portUnbound() { [ -z "$(portBoundPodName "$1")" ]; }
+portBoundTo() { [ "$(portBoundPodName "$1")" = "$2" ]; }
 poolReady() { [ "$(kubectl get ippool "$1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" = "True" ]; }
 subnetUsingIPs() { [ "$(kubectl get subnet "$SUBNET" -o jsonpath='{.status.v4usingIPs}' 2>/dev/null)" = "$1" ]; }
 lspExists() {
   kubectl -n kube-system exec deploy/ovn-central -- ovn-nbctl --bare --columns=name find logical_switch_port "name=$1" 2>/dev/null | grep -qx "$1"
 }
 lspAbsent() { ! lspExists "$1"; }
+lspBound() {
+  local chassis
+  chassis=$(kubectl -n kube-system exec deploy/ovn-central -- ovn-sbctl --bare --columns=chassis find port_binding "logical_port=$1" 2>/dev/null | tr -d '[]" ' || true)
+  [ -n "$chassis" ]
+}
 podPortConflictEvent() {
   kubectl get events -n "$NS" --field-selector "involvedObject.name=$CONFLICT_POD,reason=CreateOVNPortFailed" -o name 2>/dev/null | grep -q .
 }
@@ -206,6 +218,10 @@ EOF
 waitFor "pod $POD to get an address" bash -c "[ -n \"\$(kubectl get pod '$POD' -n '$NS' -o jsonpath='{.metadata.annotations.ovn\\.kubernetes\\.io/ip_address}' 2>/dev/null)\" ]"
 pod_ip=$(kubectl get pod "$POD" -n "$NS" -o jsonpath='{.metadata.annotations.ovn\.kubernetes\.io/ip_address}')
 [ "$pod_ip" != "$dynamic_ip" ] || fail "pod received the address held by port $DYNAMIC_PORT"
+waitFor "direct Pod LSP $POD.$NS" lspExists "$POD.$NS"
+if ! kubectl get ip "$POD.$NS" >/dev/null 2>&1; then
+  fail "direct Pod did not create its IP CR"
+fi
 kubectl delete pod "$POD" -n "$NS" --timeout=60s >/dev/null
 waitFor "pod $POD removal" podGone "$POD"
 waitFor "subnet usage to return to one" subnetUsingIPs 1
@@ -270,6 +286,85 @@ case "$static_lsp_addresses" in *"$STATIC_MAC"*"$STATIC_IP"*) ;;
 esac
 waitFor "subnet usage to count both ports" subnetUsingIPs 2
 
+step "a pod NIC redirects to a Port CR and reuses the same Port after pod recreation"
+kubectl apply -f - >/dev/null <<EOF
+apiVersion: kubeovn.io/v1
+kind: Port
+metadata:
+  name: $PORT_POD_PORT
+spec:
+  subnet: $SUBNET
+EOF
+waitFor "port $PORT_POD_PORT to become ready" portReady "$PORT_POD_PORT"
+pod_port_ip=$(kubectl get port "$PORT_POD_PORT" -o jsonpath='{.status.v4IpAddress}')
+pod_port_mac=$(kubectl get port "$PORT_POD_PORT" -o jsonpath='{.status.macAddress}')
+[ -n "$pod_port_ip" ] || fail "port $PORT_POD_PORT has no address for pod redirection"
+[ -n "$pod_port_mac" ] || fail "port $PORT_POD_PORT has no MAC for pod redirection"
+waitFor "Port LSP $PORT_POD_PORT" lspExists "$PORT_POD_PORT"
+waitFor "subnet usage before pod redirection" subnetUsingIPs 3
+
+kubectl apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: $PORT_POD
+  namespace: $NS
+  annotations:
+    ovn.kubernetes.io/port: $PORT_POD_PORT
+spec:
+  containers:
+  - name: pause
+    image: $TEST_IMAGE
+    command: ["sleep", "3600"]
+  terminationGracePeriodSeconds: 0
+EOF
+waitFor "port-backed pod $PORT_POD to get an address" bash -c "[ -n \"\$(kubectl get pod '$PORT_POD' -n '$NS' -o jsonpath='{.metadata.annotations.ovn\\.kubernetes\\.io/ip_address}' 2>/dev/null)\" ]"
+waitFor "port-backed pod $PORT_POD to become running" podRunning "$PORT_POD"
+[ "$(kubectl get pod "$PORT_POD" -n "$NS" -o jsonpath='{.metadata.annotations.ovn\.kubernetes\.io/ip_address}')" = "$pod_port_ip" ] || fail "port-backed pod did not receive Port IP $pod_port_ip"
+[ "$(kubectl get pod "$PORT_POD" -n "$NS" -o jsonpath='{.metadata.annotations.ovn\.kubernetes\.io/mac_address}')" = "$pod_port_mac" ] || fail "port-backed pod did not receive Port MAC $pod_port_mac"
+[ "$(kubectl get pod "$PORT_POD" -n "$NS" -o jsonpath='{.metadata.annotations.ovn\.kubernetes\.io/logical_switch}')" = "$SUBNET" ] || fail "port-backed pod did not inherit the Port subnet"
+[ "$(kubectl get pod "$PORT_POD" -n "$NS" -o jsonpath='{.metadata.annotations.ovn\.kubernetes\.io/lsp_name}')" = "$PORT_POD_PORT" ] || fail "port-backed pod did not record the redirected LSP name"
+waitFor "Port $PORT_POD_PORT binding to pod $PORT_POD" portBoundTo "$PORT_POD_PORT" "$PORT_POD"
+waitFor "Port LSP $PORT_POD_PORT chassis binding" lspBound "$PORT_POD_PORT"
+if kubectl get ip "$PORT_POD.$NS" >/dev/null 2>&1; then
+  fail "a port-backed pod must not create a pod IP CR"
+fi
+if kubectl get ip "$PORT_POD_PORT" >/dev/null 2>&1; then
+  fail "a port-backed pod must not convert the Port into an IP CR"
+fi
+waitFor "subnet usage after pod redirection" subnetUsingIPs 3
+
+kubectl delete pod "$PORT_POD" -n "$NS" --timeout=60s >/dev/null
+waitFor "port-backed pod $PORT_POD removal" podGone "$PORT_POD"
+waitFor "Port $PORT_POD_PORT unbinding after pod deletion" portUnbound "$PORT_POD_PORT"
+waitFor "Port LSP $PORT_POD_PORT retained after pod deletion" lspExists "$PORT_POD_PORT"
+waitFor "subnet usage after port-backed pod deletion" subnetUsingIPs 3
+
+kubectl apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: $PORT_POD_2
+  namespace: $NS
+  annotations:
+    ovn.kubernetes.io/port: $PORT_POD_PORT
+spec:
+  containers:
+  - name: pause
+    image: $TEST_IMAGE
+    command: ["sleep", "3600"]
+  terminationGracePeriodSeconds: 0
+EOF
+waitFor "recreated port-backed pod $PORT_POD_2 to get an address" bash -c "[ -n \"\$(kubectl get pod '$PORT_POD_2' -n '$NS' -o jsonpath='{.metadata.annotations.ovn\\.kubernetes\\.io/ip_address}' 2>/dev/null)\" ]"
+waitFor "recreated port-backed pod $PORT_POD_2 to become running" podRunning "$PORT_POD_2"
+[ "$(kubectl get pod "$PORT_POD_2" -n "$NS" -o jsonpath='{.metadata.annotations.ovn\.kubernetes\.io/ip_address}')" = "$pod_port_ip" ] || fail "recreated pod did not reuse Port IP $pod_port_ip"
+[ "$(kubectl get pod "$PORT_POD_2" -n "$NS" -o jsonpath='{.metadata.annotations.ovn\.kubernetes\.io/mac_address}')" = "$pod_port_mac" ] || fail "recreated pod did not reuse Port MAC $pod_port_mac"
+waitFor "Port $PORT_POD_PORT binding to recreated pod $PORT_POD_2" portBoundTo "$PORT_POD_PORT" "$PORT_POD_2"
+waitFor "Port LSP $PORT_POD_PORT rebinding" lspBound "$PORT_POD_PORT"
+if kubectl get ip "$PORT_POD_2.$NS" >/dev/null 2>&1; then
+  fail "recreated port-backed pod created a pod IP CR"
+fi
+
 step "Port stays independent of IPPool: an IPPool address cannot be claimed as a new Port IP"
 kubectl apply -f - >/dev/null <<EOF
 apiVersion: kubeovn.io/v1
@@ -322,11 +417,28 @@ kubectl -n kube-system rollout restart deploy/kube-ovn-controller >/dev/null
 kubectl -n kube-system rollout status deploy/kube-ovn-controller --timeout=120s >/dev/null
 waitFor "dynamic port after restart" portReady "$DYNAMIC_PORT"
 waitFor "static port after restart" portReady "$STATIC_PORT"
+waitFor "pod-backed port after restart" portReady "$PORT_POD_PORT"
 [ "$(kubectl get port "$DYNAMIC_PORT" -o jsonpath='{.status.v4IpAddress}')" = "$dynamic_ip" ] || fail "dynamic port address changed across restart"
 [ "$(kubectl get port "$STATIC_PORT" -o jsonpath='{.status.v4IpAddress}')" = "$STATIC_IP" ] || fail "static port address changed across restart"
+[ "$(kubectl get port "$PORT_POD_PORT" -o jsonpath='{.status.v4IpAddress}')" = "$pod_port_ip" ] || fail "pod-backed port address changed across restart"
+waitFor "pod-backed Port binding after restart" portBoundTo "$PORT_POD_PORT" "$PORT_POD_2"
 waitFor "dynamic LSP after restart" lspExists "$DYNAMIC_PORT"
 waitFor "static LSP after restart" lspExists "$STATIC_PORT"
-waitFor "subnet usage after restart" subnetUsingIPs 2
+waitFor "pod-backed Port LSP after restart" lspExists "$PORT_POD_PORT"
+waitFor "pod-backed Port chassis binding after restart" lspBound "$PORT_POD_PORT"
+waitFor "subnet usage after restart" subnetUsingIPs 3
+
+step "deleting a bound Port waits for the consuming pod before cleaning LSP and IPAM"
+kubectl delete port "$PORT_POD_PORT" --wait=false >/dev/null
+waitFor "Port $PORT_POD_PORT deletion timestamp" bash -c "kubectl get port '$PORT_POD_PORT' -o jsonpath='{.metadata.deletionTimestamp}' 2>/dev/null | grep -q ."
+if kubectl wait --for=delete "port/$PORT_POD_PORT" --timeout=5s >/dev/null 2>&1; then
+  fail "bound Port $PORT_POD_PORT was deleted while pod $PORT_POD_2 still existed"
+fi
+kubectl delete pod "$PORT_POD_2" -n "$NS" --timeout=60s >/dev/null
+waitFor "port-backed pod $PORT_POD_2 removal" podGone "$PORT_POD_2"
+waitFor "bound Port $PORT_POD_PORT deletion after pod removal" portGone "$PORT_POD_PORT"
+waitFor "bound Port LSP cleanup" lspAbsent "$PORT_POD_PORT"
+waitFor "subnet usage after bound Port cleanup" subnetUsingIPs 2
 
 step "deleting a Port removes its LSP first and returns the address to IPAM"
 kubectl delete port "$DYNAMIC_PORT" --timeout=60s >/dev/null
@@ -357,4 +469,4 @@ waitFor "static port deletion" portGone "$STATIC_PORT"
 waitFor "static LSP cleanup" lspAbsent "$STATIC_PORT"
 waitFor "subnet deletion" bash -c "! kubectl get subnet '$SUBNET' >/dev/null 2>&1"
 
-echo "PASS: Port allocation, conflict handling, LSP binding, restart recovery, IPAM reuse, and cleanup"
+echo "PASS: Port allocation, Pod redirection, conflict handling, LSP binding, restart recovery, IPAM reuse, and cleanup"

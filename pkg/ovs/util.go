@@ -26,6 +26,30 @@ func PodNameToPortName(pod, namespace, provider string) string {
 	return fmt.Sprintf("%s.%s.%s", pod, namespace, provider)
 }
 
+// PodLSPName returns the logical switch port name for a pod NIC. A pod that
+// selects a Port CR uses that Port's name; otherwise it keeps the legacy
+// pod.namespace[.provider] name.
+func PodLSPName(pod, namespace, provider string, annotations map[string]string) string {
+	if annotations != nil {
+		if lspName := annotations[fmt.Sprintf(util.LSPNameAnnotationTemplate, provider)]; lspName != "" {
+			return lspName
+		}
+		if portName := annotations[fmt.Sprintf(util.PortAnnotationTemplate, provider)]; portName != "" {
+			return portName
+		}
+	}
+	return PodNameToPortName(pod, namespace, provider)
+}
+
+// PodUsesPort reports whether the pod NIC is redirected to a Port CR.
+func PodUsesPort(annotations map[string]string, provider string) bool {
+	if annotations == nil {
+		return false
+	}
+	return annotations[fmt.Sprintf(util.PortAnnotationTemplate, provider)] != "" ||
+		annotations[fmt.Sprintf(util.LSPNameAnnotationTemplate, provider)] != ""
+}
+
 func GetLocalnetName(subnet string) string {
 	return "localnet." + subnet
 }

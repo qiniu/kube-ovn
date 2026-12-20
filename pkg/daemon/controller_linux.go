@@ -879,7 +879,7 @@ func (c *Controller) handleUpdatePod(key string) error {
 
 	// set default nic bandwidth
 	//  ovsIngress and ovsEgress are derived from the pod's egress and ingress rate annotations respectively, their roles are reversed from the OVS interface perspective.
-	ifaceID := ovs.PodNameToPortName(podName, pod.Namespace, util.OvnProvider)
+	ifaceID := ovs.PodLSPName(podName, pod.Namespace, util.OvnProvider, pod.Annotations)
 	ovsIngress := pod.Annotations[util.EgressRateAnnotation]
 	ovsEgress := pod.Annotations[util.IngressRateAnnotation]
 	err = ovs.SetInterfaceBandwidth(podName, pod.Namespace, ifaceID, ovsIngress, ovsEgress)
@@ -914,7 +914,7 @@ func (c *Controller) handleUpdatePod(key string) error {
 			podName = pod.Annotations[fmt.Sprintf(util.VMAnnotationTemplate, provider)]
 		}
 		if pod.Annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, provider)] == "true" {
-			ifaceID = ovs.PodNameToPortName(podName, pod.Namespace, provider)
+			ifaceID = ovs.PodLSPName(podName, pod.Namespace, provider, pod.Annotations)
 
 			err = ovs.SetInterfaceBandwidth(podName, pod.Namespace, ifaceID, pod.Annotations[fmt.Sprintf(util.EgressRateAnnotationTemplate, provider)], pod.Annotations[fmt.Sprintf(util.IngressRateAnnotationTemplate, provider)])
 			if err != nil {

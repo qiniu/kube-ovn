@@ -299,7 +299,13 @@ func newFakeControllerWithOptions(t *testing.T, opts *FakeControllerOptions) (*f
 	portInformer := kubeovnInformerFactory.Kubeovn().V1().Ports()
 	virtualIPInformer := kubeovnInformerFactory.Kubeovn().V1().Vips()
 	ovnEipInformer := kubeovnInformerFactory.Kubeovn().V1().OvnEips()
-	if err := portInformer.Informer().AddIndexers(cache.Indexers{IndexPortBySubnet: indexPortBySubnet}); err != nil {
+	if err := portInformer.Informer().AddIndexers(cache.Indexers{
+		IndexPortBySubnet:   indexPortBySubnet,
+		IndexPortByBoundPod: indexPortByBoundPod,
+	}); err != nil {
+		return nil, err
+	}
+	if err := podInformer.Informer().AddIndexers(cache.Indexers{IndexPodByPort: indexPodByPort}); err != nil {
 		return nil, err
 	}
 	vpcNatGwInformer := kubeovnInformerFactory.Kubeovn().V1().VpcNatGateways()
@@ -336,6 +342,7 @@ func newFakeControllerWithOptions(t *testing.T, opts *FakeControllerOptions) (*f
 		svcIndexer:              serviceInformer.Informer().GetIndexer(),
 		namespacesLister:        namespaceInformer.Lister(),
 		podsLister:              podInformer.Lister(),
+		podIndexer:              podInformer.Informer().GetIndexer(),
 		endpointSlicesLister:    endpointSliceInformer.Lister(),
 		nodesLister:             nodeInformer.Lister(),
 		configMapsLister:        configMapInformer.Lister(),

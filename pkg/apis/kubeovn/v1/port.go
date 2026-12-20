@@ -143,11 +143,26 @@ type PortStatus struct {
 	// +optional
 	LogicalSwitchPort string `json:"logicalSwitchPort,omitempty"`
 
+	// BoundPod identifies the pod NIC currently consuming this Port. The Port
+	// remains the owner of the address and logical switch port when a pod is
+	// deleted; this field records only the active consumer binding.
+	// +optional
+	BoundPod *PortBoundPod `json:"boundPod,omitempty"`
+
 	// Conditions represents the latest state of the port.
 	// +optional
 	// +patchMergeKey=type
 	// +patchStrategy=merge
 	Conditions []Condition `json:"conditions,omitempty" patchStrategy:"merge" patchMergeKey:"type"`
+}
+
+// PortBoundPod identifies the pod NIC currently bound to a Port.
+type PortBoundPod struct {
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+	UID       string `json:"uid"`
+	Provider  string `json:"provider,omitempty"`
+	NodeName  string `json:"nodeName,omitempty"`
 }
 
 func (s *PortStatus) setConditionValue(ctype ConditionType, status corev1.ConditionStatus, reason, message string, generation int64) {

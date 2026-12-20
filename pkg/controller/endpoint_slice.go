@@ -943,7 +943,7 @@ func getEndpointTargetLSPNameFromProvider(pod *v1.Pod, provider string) string {
 		target = vmName
 	}
 
-	return ovs.PodNameToPortName(target, pod.Namespace, provider)
+	return ovs.PodLSPName(target, pod.Namespace, provider, pod.Annotations)
 }
 
 // getEndpointTargetLSP returns the name of the LSP on which addresses are attached for a specific pod

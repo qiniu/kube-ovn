@@ -481,7 +481,7 @@ func (c *Controller) markAndCleanLSP() error {
 			if !isProviderOvn {
 				continue
 			}
-			ipMap.Add(ovs.PodNameToPortName(podName, pod.Namespace, providerName))
+			ipMap.Add(ovs.PodLSPName(podName, pod.Namespace, providerName, pod.Annotations))
 		}
 	}
 	for _, node := range nodes {

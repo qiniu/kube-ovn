@@ -108,7 +108,7 @@ func (c *Controller) StartTProxyTCPPortProbe() {
 		if vmName := pod.Annotations[util.VMAnnotation]; vmName != "" {
 			podName = vmName
 		}
-		iface := ovs.PodNameToPortName(podName, pod.Namespace, util.OvnProvider)
+		iface := ovs.PodLSPName(podName, pod.Namespace, util.OvnProvider, pod.Annotations)
 		nsName, err := ovs.GetInterfacePodNs(iface)
 		if err != nil {
 			klog.Errorf("failed to get netns for pod %s/%s: %v", pod.Namespace, pod.Name, err)

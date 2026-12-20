@@ -48,6 +48,8 @@ func TestPortCRDSchema(t *testing.T) {
 			require.Contains(t, block, "deviceOwner:")
 			require.Contains(t, block, "allowedAddressPairs:")
 			require.Contains(t, block, "logicalSwitchPort:")
+			require.Contains(t, block, "boundPod:")
+			require.Contains(t, block, "nodeName:")
 			require.Contains(t, block, "observedGeneration:")
 			require.Equal(t, 4, strings.Count(unquote(block), "rule: self == oldSelf"),
 				"%s: subnet, v4IpAddress, v6IpAddress and macAddress must be immutable", path)
