@@ -452,6 +452,9 @@ func (c *Controller) getPodKubeovnNets(pod *v1.Pod) ([]*kubeovnNet, error) {
 	if err != nil {
 		return nil, err
 	}
+	if !ovs.PodHasPortReference(pod.Annotations) {
+		return podNets, nil
+	}
 	for _, podNet := range podNets {
 		portName := pod.Annotations[fmt.Sprintf(util.PortAnnotationTemplate, podNet.ProviderName)]
 		if pod.Annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, podNet.ProviderName)] == "true" {
@@ -484,15 +487,19 @@ func (c *Controller) getPodKubeovnNetsBase(pod *v1.Pod) ([]*kubeovnNet, error) {
 		return podNets, nil
 	}
 
-	defaultSubnet, err := c.getPodDefaultSubnet(pod)
-	if err != nil {
-		klog.Error(err)
-		return nil, err
+	defaultPortSelected := pod.Annotations[util.PortAnnotation] != "" && pod.Annotations[util.DefaultNetworkAnnotation] == ""
+	var defaultSubnet *kubeovnv1.Subnet
+	if !defaultPortSelected {
+		defaultSubnet, err = c.getPodDefaultSubnet(pod)
+		if err != nil {
+			klog.Error(err)
+			return nil, err
+		}
 	}
 
 	// pod annotation default subnet not found
 	if defaultSubnet == nil {
-		if pod.Annotations[util.PortAnnotation] != "" {
+		if defaultPortSelected {
 			return append(attachmentNets, &kubeovnNet{
 				Type:         providerTypeOriginal,
 				ProviderName: util.OvnProvider,
@@ -776,193 +783,30 @@ func (c *Controller) reconcileAllocateSubnets(pod *v1.Pod, needAllocatePodNets [
 	name := pod.Name
 	klog.Infof("sync pod %s/%s allocated", namespace, name)
 
-	vipsMap := c.getVirtualIPs(pod, needAllocatePodNets)
 	isVMPod, vmName := isVMPod(pod)
 	podType := getPodType(pod)
-	podName := c.getNameByPod(pod)
-	// todo: isVmPod, getPodType, getNameByPod has duplicated logic
-	if err := c.checkPodPortNamesAvailable(podName, namespace, needAllocatePodNets); err != nil {
-		c.recorder.Eventf(pod, v1.EventTypeWarning, "CreateOVNPortFailed", err.Error())
-		return nil, err
-	}
-
-	var err error
 	var vmKey string
 	if isVMPod && c.config.EnableKeepVMIP {
 		vmKey = fmt.Sprintf("%s/%s", namespace, vmName)
 	}
+	var vipsMap map[string]string
+	for _, podNet := range needAllocatePodNets {
+		if podNet.PortName == "" {
+			vipsMap = c.getVirtualIPs(pod, needAllocatePodNets)
+			break
+		}
+	}
+	var err error
 	// Avoid create lsp for already running pod in ovn-nb when controller restart
 	patch := util.KVPatch{}
 	for _, podNet := range needAllocatePodNets {
-		// the subnet may changed when alloc static ip from the latter subnet after ns supports multi subnets
-		v4IP, v6IP, mac, subnet, err := c.acquireAddress(pod, podNet)
-		if err != nil {
-			c.recorder.Eventf(pod, v1.EventTypeWarning, "AcquireAddressFailed", err.Error())
-			klog.Error(err)
-			return nil, err
-		}
-		ipStr := util.GetStringIP(v4IP, v6IP)
-
-		if mac == "" {
-			patch[fmt.Sprintf(util.MacAddressAnnotationTemplate, podNet.ProviderName)] = nil
-		} else {
-			patch[fmt.Sprintf(util.MacAddressAnnotationTemplate, podNet.ProviderName)] = mac
-		}
-		patch[fmt.Sprintf(util.CidrAnnotationTemplate, podNet.ProviderName)] = subnet.Spec.CIDRBlock
-		patch[fmt.Sprintf(util.GatewayAnnotationTemplate, podNet.ProviderName)] = subnet.Spec.Gateway
-		if !podNet.DisableIPAM {
-			patch[fmt.Sprintf(util.IPAddressAnnotationTemplate, podNet.ProviderName)] = ipStr
-			if err := util.ValidateNetworkBroadcast(subnet.Spec.CIDRBlock, ipStr); err != nil {
-				klog.Errorf("validate pod %s/%s provider %s failed: %v", namespace, name, podNet.ProviderName, err)
-				c.recorder.Eventf(pod, v1.EventTypeWarning, "ValidatePodNetworkFailed", err.Error())
+		if podNet.PortName != "" {
+			if err := c.reconcileAllocatePortPodNet(pod, podNet, vmKey, vmName, patch); err != nil {
 				return nil, err
 			}
-		}
-		if isOvnSubnet(subnet) {
-			patch[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, podNet.ProviderName)] = subnet.Name
-			if podNet.PortName != "" {
-				patch[fmt.Sprintf(util.LSPNameAnnotationTemplate, podNet.ProviderName)] = podNet.PortName
-			}
-			if pod.Annotations[fmt.Sprintf(util.PodNicAnnotationTemplate, podNet.ProviderName)] == "" {
-				patch[fmt.Sprintf(util.PodNicAnnotationTemplate, podNet.ProviderName)] = c.config.PodNicType
-			}
-
-			if util.IsOvnVpcSubnet(subnet) {
-				// Gate: never persist pod annotations for an OVN VPC subnet whose VPC tunnel key
-				// has not been synced from OVN SB yet, otherwise Cilium falls back to the non-VPC
-				// endpoint scheme. The pod allocation path does not wait for subnet Ready, so the
-				// gate must live here. This checks the resolved subnet (which may differ from
-				// podNet.Subnet for a static IP in a multi-subnet namespace) before the annotation
-				// patch is committed. In a multi-NIC pod, earlier loop iterations may already have
-				// created idempotent LSP/IP CR state, but CNI-visible annotations remain all-or-
-				// nothing and the retry safely reconciles those objects again.
-				tunnelKey := c.vpcTunnelKey(subnet)
-				if !util.IsValidTunnelKey(tunnelKey) {
-					err := fmt.Errorf("vpc %s tunnel key of subnet %s not observed on allocation, requeuing", subnet.Spec.Vpc, subnet.Name)
-					c.recorder.Eventf(pod, v1.EventTypeWarning, "AcquireAddressFailed", err.Error())
-					klog.Error(err)
-					return nil, err
-				}
-				patch[fmt.Sprintf(util.TunnelKeyAnnotationTemplate, podNet.ProviderName)] = strconv.Itoa(tunnelKey)
-			} else {
-				// OVN vlan/underlay subnets keep their OVN NIC annotations but never carry tunnel_key.
-				patch[fmt.Sprintf(util.TunnelKeyAnnotationTemplate, podNet.ProviderName)] = nil
-			}
-		} else {
-			patch[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, podNet.ProviderName)] = nil
-			patch[fmt.Sprintf(util.PodNicAnnotationTemplate, podNet.ProviderName)] = nil
-			patch[fmt.Sprintf(util.TunnelKeyAnnotationTemplate, podNet.ProviderName)] = nil
-		}
-		// Do not persist allocated independently: for an OVN VPC provider its
-		// IP/network annotations and tunnel_key are already in this same patch.
-		patch[fmt.Sprintf(util.AllocatedAnnotationTemplate, podNet.ProviderName)] = "true"
-		if vmKey != "" {
-			patch[fmt.Sprintf(util.VMAnnotationTemplate, podNet.ProviderName)] = vmName
-		}
-
-		if podNet.Type != providerTypeIPAM {
-			if (subnet.Spec.Vlan == "" || subnet.Spec.LogicalGateway || subnet.Spec.U2OInterconnection) && subnet.Spec.Vpc != "" {
-				patch[fmt.Sprintf(util.LogicalRouterAnnotationTemplate, podNet.ProviderName)] = subnet.Spec.Vpc
-			}
-
-			if subnet.Spec.Vlan != "" {
-				vlan, err := c.vlansLister.Get(subnet.Spec.Vlan)
-				if err != nil {
-					klog.Error(err)
-					c.recorder.Eventf(pod, v1.EventTypeWarning, "GetVlanInfoFailed", err.Error())
-					return nil, err
-				}
-				patch[fmt.Sprintf(util.VlanIDAnnotationTemplate, podNet.ProviderName)] = strconv.Itoa(vlan.Spec.ID)
-				patch[fmt.Sprintf(util.ProviderNetworkTemplate, podNet.ProviderName)] = vlan.Spec.Provider
-			}
-
-			if podNet.PortName == "" {
-				portSecurity := false
-				if pod.Annotations[fmt.Sprintf(util.PortSecurityAnnotationTemplate, podNet.ProviderName)] == "true" {
-					portSecurity = true
-				}
-
-				vips := vipsMap[fmt.Sprintf("%s.%s", podNet.Subnet.Name, podNet.ProviderName)]
-				for ip := range strings.SplitSeq(vips, ",") {
-					if ip != "" && net.ParseIP(ip) == nil {
-						klog.Errorf("invalid vip address '%s' for pod %s", ip, name)
-						vips = ""
-						break
-					}
-				}
-
-				portName := ovs.PodNameToPortName(podName, namespace, podNet.ProviderName)
-				dhcpOptions := &ovs.DHCPOptionsUUIDs{
-					DHCPv4OptionsUUID: subnet.Status.DHCPv4OptionsUUID,
-					DHCPv6OptionsUUID: subnet.Status.DHCPv6OptionsUUID,
-				}
-
-				var oldSgList []string
-				if vmKey != "" {
-					existingLsp, err := c.OVNNbClient.GetLogicalSwitchPort(portName, true)
-					if err != nil {
-						klog.Errorf("failed to get logical switch port %s: %v", portName, err)
-						return nil, err
-					}
-					if existingLsp != nil {
-						oldSgList, _ = c.getPortSg(existingLsp)
-					}
-				}
-
-				securityGroupAnnotation := pod.Annotations[fmt.Sprintf(util.SecurityGroupAnnotationTemplate, podNet.ProviderName)]
-				allocation := portmgr.Allocation{
-					PortName:    portName,
-					Subnet:      subnet.Name,
-					V4IPAddress: v4IP,
-					V6IPAddress: v6IP,
-					IPAddress:   ipStr,
-					MACAddress:  mac,
-				}
-				bindOptions := portmgr.BindOptions{
-					PortSecurity:     portSecurity,
-					SecurityGroups:   securityGroupAnnotation,
-					AllowedAddresses: vips,
-					EnableDHCP:       !podNet.DisableIPAM && podNet.Subnet.Spec.EnableDHCP,
-					DHCPOptions:      dhcpOptions,
-					VPC:              subnet.Spec.Vpc,
-					PodName:          podName,
-					Namespace:        pod.Namespace,
-					Layer2Forward:    pod.Annotations[fmt.Sprintf(util.Layer2ForwardAnnotationTemplate, podNet.ProviderName)] == "true",
-				}
-				if err := c.bindPodPort(portName, allocation, bindOptions); err != nil {
-					c.recorder.Eventf(pod, v1.EventTypeWarning, "CreateOVNPortFailed", err.Error())
-					klog.Errorf("%v", err)
-					return nil, err
-				}
-
-				if securityGroupAnnotation != "" || oldSgList != nil {
-					securityGroups := strings.ReplaceAll(securityGroupAnnotation, " ", "")
-					newSgList := strings.Split(securityGroups, ",")
-					sgNames := util.UnionStringSlice(oldSgList, newSgList)
-					for _, sgName := range sgNames {
-						if sgName != "" {
-							c.syncSgPortsQueue.Add(sgName)
-						}
-					}
-				}
-
-				if vips != "" {
-					c.syncVirtualPortsQueue.Add(podNet.Subnet.Name)
-				}
-			}
-		}
-		if podNet.DisableIPAM {
 			continue
 		}
-		if podNet.PortName != "" {
-			// Port CRs own their LSP and IPAM allocation; do not create a pod IP CR.
-			continue
-		}
-		// CreatePort may fail, so put ip CR creation after CreatePort
-		ipCRName := ovs.PodNameToPortName(podName, pod.Namespace, podNet.ProviderName)
-		if err := c.createOrUpdateIPCR(ipCRName, podName, ipStr, mac, subnet.Name, pod.Namespace, pod.Spec.NodeName, podType); err != nil {
-			err = fmt.Errorf("failed to create ips CR %s.%s: %w", podName, pod.Namespace, err)
-			klog.Error(err)
+		if err := c.reconcileAllocateDirectPodNet(pod, podNet, vipsMap, vmKey, vmName, podType, patch); err != nil {
 			return nil, err
 		}
 	}
@@ -1007,6 +851,232 @@ func (c *Controller) reconcileAllocateSubnets(pod *v1.Pod, needAllocatePodNets [
 	}
 
 	return pod, nil
+}
+
+func (c *Controller) reconcileAllocateDirectPodNet(pod *v1.Pod, podNet *kubeovnNet, vipsMap map[string]string, vmKey, vmName, podType string, patch util.KVPatch) error {
+	namespace := pod.Namespace
+	name := pod.Name
+	podName := c.getNameByPod(pod)
+	directPortName := ovs.PodNameToPortName(podName, namespace, podNet.ProviderName)
+	if podNet.Type != providerTypeIPAM {
+		if err := c.ensureDirectPodLSPNameAvailable(directPortName); err != nil {
+			c.recorder.Eventf(pod, v1.EventTypeWarning, "CreateOVNPortFailed", err.Error())
+			return err
+		}
+	}
+	v4IP, v6IP, mac, subnet, err := c.acquireAddress(pod, podNet)
+	if err != nil {
+		c.recorder.Eventf(pod, v1.EventTypeWarning, "AcquireAddressFailed", err.Error())
+		klog.Error(err)
+		return err
+	}
+	ipStr := util.GetStringIP(v4IP, v6IP)
+
+	if mac == "" {
+		patch[fmt.Sprintf(util.MacAddressAnnotationTemplate, podNet.ProviderName)] = nil
+	} else {
+		patch[fmt.Sprintf(util.MacAddressAnnotationTemplate, podNet.ProviderName)] = mac
+	}
+	patch[fmt.Sprintf(util.CidrAnnotationTemplate, podNet.ProviderName)] = subnet.Spec.CIDRBlock
+	patch[fmt.Sprintf(util.GatewayAnnotationTemplate, podNet.ProviderName)] = subnet.Spec.Gateway
+	if !podNet.DisableIPAM {
+		patch[fmt.Sprintf(util.IPAddressAnnotationTemplate, podNet.ProviderName)] = ipStr
+		if err := util.ValidateNetworkBroadcast(subnet.Spec.CIDRBlock, ipStr); err != nil {
+			klog.Errorf("validate pod %s/%s provider %s failed: %v", namespace, name, podNet.ProviderName, err)
+			c.recorder.Eventf(pod, v1.EventTypeWarning, "ValidatePodNetworkFailed", err.Error())
+			return err
+		}
+	}
+	if isOvnSubnet(subnet) {
+		patch[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, podNet.ProviderName)] = subnet.Name
+		if pod.Annotations[fmt.Sprintf(util.PodNicAnnotationTemplate, podNet.ProviderName)] == "" {
+			patch[fmt.Sprintf(util.PodNicAnnotationTemplate, podNet.ProviderName)] = c.config.PodNicType
+		}
+
+		if util.IsOvnVpcSubnet(subnet) {
+			tunnelKey := c.vpcTunnelKey(subnet)
+			if !util.IsValidTunnelKey(tunnelKey) {
+				err := fmt.Errorf("vpc %s tunnel key of subnet %s not observed on allocation, requeuing", subnet.Spec.Vpc, subnet.Name)
+				c.recorder.Eventf(pod, v1.EventTypeWarning, "AcquireAddressFailed", err.Error())
+				klog.Error(err)
+				return err
+			}
+			patch[fmt.Sprintf(util.TunnelKeyAnnotationTemplate, podNet.ProviderName)] = strconv.Itoa(tunnelKey)
+		} else {
+			patch[fmt.Sprintf(util.TunnelKeyAnnotationTemplate, podNet.ProviderName)] = nil
+		}
+	} else {
+		patch[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, podNet.ProviderName)] = nil
+		patch[fmt.Sprintf(util.PodNicAnnotationTemplate, podNet.ProviderName)] = nil
+		patch[fmt.Sprintf(util.TunnelKeyAnnotationTemplate, podNet.ProviderName)] = nil
+	}
+	patch[fmt.Sprintf(util.AllocatedAnnotationTemplate, podNet.ProviderName)] = "true"
+	if vmKey != "" {
+		patch[fmt.Sprintf(util.VMAnnotationTemplate, podNet.ProviderName)] = vmName
+	}
+
+	if podNet.Type != providerTypeIPAM {
+		if (subnet.Spec.Vlan == "" || subnet.Spec.LogicalGateway || subnet.Spec.U2OInterconnection) && subnet.Spec.Vpc != "" {
+			patch[fmt.Sprintf(util.LogicalRouterAnnotationTemplate, podNet.ProviderName)] = subnet.Spec.Vpc
+		}
+		if subnet.Spec.Vlan != "" {
+			vlan, err := c.vlansLister.Get(subnet.Spec.Vlan)
+			if err != nil {
+				klog.Error(err)
+				c.recorder.Eventf(pod, v1.EventTypeWarning, "GetVlanInfoFailed", err.Error())
+				return err
+			}
+			patch[fmt.Sprintf(util.VlanIDAnnotationTemplate, podNet.ProviderName)] = strconv.Itoa(vlan.Spec.ID)
+			patch[fmt.Sprintf(util.ProviderNetworkTemplate, podNet.ProviderName)] = vlan.Spec.Provider
+		}
+
+		portSecurity := pod.Annotations[fmt.Sprintf(util.PortSecurityAnnotationTemplate, podNet.ProviderName)] == "true"
+		vips := vipsMap[fmt.Sprintf("%s.%s", podNet.Subnet.Name, podNet.ProviderName)]
+		for ip := range strings.SplitSeq(vips, ",") {
+			if ip != "" && net.ParseIP(ip) == nil {
+				klog.Errorf("invalid vip address '%s' for pod %s", ip, name)
+				vips = ""
+				break
+			}
+		}
+
+		portName := directPortName
+		dhcpOptions := &ovs.DHCPOptionsUUIDs{
+			DHCPv4OptionsUUID: subnet.Status.DHCPv4OptionsUUID,
+			DHCPv6OptionsUUID: subnet.Status.DHCPv6OptionsUUID,
+		}
+
+		var oldSgList []string
+		if vmKey != "" {
+			existingLsp, err := c.OVNNbClient.GetLogicalSwitchPort(portName, true)
+			if err != nil {
+				klog.Errorf("failed to get logical switch port %s: %v", portName, err)
+				return err
+			}
+			if existingLsp != nil {
+				oldSgList, _ = c.getPortSg(existingLsp)
+			}
+		}
+
+		securityGroupAnnotation := pod.Annotations[fmt.Sprintf(util.SecurityGroupAnnotationTemplate, podNet.ProviderName)]
+		allocation := portmgr.Allocation{
+			PortName:    portName,
+			Subnet:      subnet.Name,
+			V4IPAddress: v4IP,
+			V6IPAddress: v6IP,
+			IPAddress:   ipStr,
+			MACAddress:  mac,
+		}
+		bindOptions := portmgr.BindOptions{
+			PortSecurity:     portSecurity,
+			SecurityGroups:   securityGroupAnnotation,
+			AllowedAddresses: vips,
+			EnableDHCP:       !podNet.DisableIPAM && podNet.Subnet.Spec.EnableDHCP,
+			DHCPOptions:      dhcpOptions,
+			VPC:              subnet.Spec.Vpc,
+			PodName:          podName,
+			Namespace:        pod.Namespace,
+			Layer2Forward:    pod.Annotations[fmt.Sprintf(util.Layer2ForwardAnnotationTemplate, podNet.ProviderName)] == "true",
+		}
+		if err := c.bindDirectPodPort(portName, allocation, bindOptions); err != nil {
+			c.recorder.Eventf(pod, v1.EventTypeWarning, "CreateOVNPortFailed", err.Error())
+			klog.Errorf("%v", err)
+			return err
+		}
+
+		if securityGroupAnnotation != "" || oldSgList != nil {
+			securityGroups := strings.ReplaceAll(securityGroupAnnotation, " ", "")
+			newSgList := strings.Split(securityGroups, ",")
+			sgNames := util.UnionStringSlice(oldSgList, newSgList)
+			for _, sgName := range sgNames {
+				if sgName != "" {
+					c.syncSgPortsQueue.Add(sgName)
+				}
+			}
+		}
+
+		if vips != "" {
+			c.syncVirtualPortsQueue.Add(podNet.Subnet.Name)
+		}
+	}
+	if podNet.DisableIPAM {
+		return nil
+	}
+	// CreatePort may fail, so put ip CR creation after CreatePort
+	ipCRName := ovs.PodNameToPortName(podName, pod.Namespace, podNet.ProviderName)
+	if err := c.createOrUpdateIPCR(ipCRName, podName, ipStr, mac, subnet.Name, pod.Namespace, pod.Spec.NodeName, podType); err != nil {
+		err = fmt.Errorf("failed to create ips CR %s.%s: %w", podName, pod.Namespace, err)
+		klog.Error(err)
+		return err
+	}
+	return nil
+}
+
+func (c *Controller) reconcileAllocatePortPodNet(pod *v1.Pod, podNet *kubeovnNet, vmKey, vmName string, patch util.KVPatch) error {
+	v4IP, v6IP, mac, subnet, err := c.acquirePortAddress(pod, podNet)
+	if err != nil {
+		c.recorder.Eventf(pod, v1.EventTypeWarning, "AcquireAddressFailed", err.Error())
+		klog.Error(err)
+		return err
+	}
+	ipStr := util.GetStringIP(v4IP, v6IP)
+	if mac == "" {
+		patch[fmt.Sprintf(util.MacAddressAnnotationTemplate, podNet.ProviderName)] = nil
+	} else {
+		patch[fmt.Sprintf(util.MacAddressAnnotationTemplate, podNet.ProviderName)] = mac
+	}
+	patch[fmt.Sprintf(util.CidrAnnotationTemplate, podNet.ProviderName)] = subnet.Spec.CIDRBlock
+	patch[fmt.Sprintf(util.GatewayAnnotationTemplate, podNet.ProviderName)] = subnet.Spec.Gateway
+	patch[fmt.Sprintf(util.IPAddressAnnotationTemplate, podNet.ProviderName)] = ipStr
+	if err := util.ValidateNetworkBroadcast(subnet.Spec.CIDRBlock, ipStr); err != nil {
+		klog.Errorf("validate port-backed pod %s/%s provider %s failed: %v", pod.Namespace, pod.Name, podNet.ProviderName, err)
+		c.recorder.Eventf(pod, v1.EventTypeWarning, "ValidatePodNetworkFailed", err.Error())
+		return err
+	}
+	if isOvnSubnet(subnet) {
+		patch[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, podNet.ProviderName)] = subnet.Name
+		patch[fmt.Sprintf(util.LSPNameAnnotationTemplate, podNet.ProviderName)] = podNet.PortName
+		if pod.Annotations[fmt.Sprintf(util.PodNicAnnotationTemplate, podNet.ProviderName)] == "" {
+			patch[fmt.Sprintf(util.PodNicAnnotationTemplate, podNet.ProviderName)] = c.config.PodNicType
+		}
+		if util.IsOvnVpcSubnet(subnet) {
+			tunnelKey := c.vpcTunnelKey(subnet)
+			if !util.IsValidTunnelKey(tunnelKey) {
+				err := fmt.Errorf("vpc %s tunnel key of subnet %s not observed on allocation, requeuing", subnet.Spec.Vpc, subnet.Name)
+				c.recorder.Eventf(pod, v1.EventTypeWarning, "AcquireAddressFailed", err.Error())
+				klog.Error(err)
+				return err
+			}
+			patch[fmt.Sprintf(util.TunnelKeyAnnotationTemplate, podNet.ProviderName)] = strconv.Itoa(tunnelKey)
+		} else {
+			patch[fmt.Sprintf(util.TunnelKeyAnnotationTemplate, podNet.ProviderName)] = nil
+		}
+	} else {
+		patch[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, podNet.ProviderName)] = nil
+		patch[fmt.Sprintf(util.PodNicAnnotationTemplate, podNet.ProviderName)] = nil
+		patch[fmt.Sprintf(util.LSPNameAnnotationTemplate, podNet.ProviderName)] = nil
+		patch[fmt.Sprintf(util.TunnelKeyAnnotationTemplate, podNet.ProviderName)] = nil
+	}
+	patch[fmt.Sprintf(util.AllocatedAnnotationTemplate, podNet.ProviderName)] = "true"
+	if vmKey != "" {
+		patch[fmt.Sprintf(util.VMAnnotationTemplate, podNet.ProviderName)] = vmName
+	}
+	if podNet.Type != providerTypeIPAM {
+		if (subnet.Spec.Vlan == "" || subnet.Spec.LogicalGateway || subnet.Spec.U2OInterconnection) && subnet.Spec.Vpc != "" {
+			patch[fmt.Sprintf(util.LogicalRouterAnnotationTemplate, podNet.ProviderName)] = subnet.Spec.Vpc
+		}
+		if subnet.Spec.Vlan != "" {
+			vlan, err := c.vlansLister.Get(subnet.Spec.Vlan)
+			if err != nil {
+				klog.Error(err)
+				c.recorder.Eventf(pod, v1.EventTypeWarning, "GetVlanInfoFailed", err.Error())
+				return err
+			}
+			patch[fmt.Sprintf(util.VlanIDAnnotationTemplate, podNet.ProviderName)] = strconv.Itoa(vlan.Spec.ID)
+			patch[fmt.Sprintf(util.ProviderNetworkTemplate, podNet.ProviderName)] = vlan.Spec.Provider
+		}
+	}
+	return nil
 }
 
 // do the same thing as update pod
@@ -1415,10 +1485,12 @@ func (c *Controller) handleDeletePod(key string) (err error) {
 		}
 	}
 
-	podNets, err := c.getPodKubeovnNets(pod)
+	allPodNets, err := c.getPodKubeovnNets(pod)
 	if err != nil {
 		klog.Errorf("failed to get kube-ovn nets of pod %s: %v", podKey, err)
 	}
+	directPodNets, redirectedPodNets := splitPodNets(allPodNets)
+	podNets := directPodNets
 	ports, err := c.OVNNbClient.ListNormalLogicalSwitchPorts(true, map[string]string{"pod": podKey})
 	if err != nil {
 		klog.Errorf("failed to list lsps of pod %s: %v", podKey, err)
@@ -1517,9 +1589,6 @@ func (c *Controller) handleDeletePod(key string) (err error) {
 		}
 		klog.Infof("try release all ip address for deleting pod %s", podKey)
 		for _, podNet := range podNets {
-			if podNet.PortName != "" {
-				continue
-			}
 			portName := ovs.PodNameToPortName(podName, pod.Namespace, podNet.ProviderName)
 			// if the OwnerRef has been deleted or is in the process of being deleted, all associated IPCRs must be cleaned up
 			if (isStsPod || isVMPod) && !isOwnerRefToDel && !isOwnerRefDeleted &&
@@ -1564,13 +1633,15 @@ func (c *Controller) handleDeletePod(key string) (err error) {
 			}
 		}
 	}
-	if err = c.unbindPodPorts(pod, podNets); err != nil {
-		klog.Errorf("failed to unbind ports for deleting pod %s: %v", podKey, err)
-		return err
+	if len(redirectedPodNets) > 0 || ovs.PodHasPortReference(pod.Annotations) {
+		if err = c.unbindPodPorts(pod, redirectedPodNets); err != nil {
+			klog.Errorf("failed to unbind ports for deleting pod %s: %v", podKey, err)
+			return err
+		}
 	}
 	for _, podNet := range podNets {
 		// Skip non-OVN subnets for security group synchronization
-		if podNet.PortName != "" || !isOvnSubnet(podNet.Subnet) {
+		if !isOvnSubnet(podNet.Subnet) {
 			continue
 		}
 
@@ -1586,6 +1657,20 @@ func (c *Controller) handleDeletePod(key string) (err error) {
 		}
 	}
 	return nil
+}
+
+func splitPodNets(podNets []*kubeovnNet) (direct, redirected []*kubeovnNet) {
+	for _, podNet := range podNets {
+		if podNet == nil {
+			continue
+		}
+		if podNet.PortName != "" {
+			redirected = append(redirected, podNet)
+		} else {
+			direct = append(direct, podNet)
+		}
+	}
+	return direct, redirected
 }
 
 func (c *Controller) handleUpdatePodSecurity(key string) error {
@@ -1624,9 +1709,10 @@ func (c *Controller) handleUpdatePodSecurity(key string) error {
 	vipsMap := c.getVirtualIPs(pod, podNets)
 
 	// associated with security group
-	for _, podNet := range podNets {
+	directPodNets, _ := splitPodNets(podNets)
+	for _, podNet := range directPodNets {
 		// Skip non-OVN subnets (e.g., macvlan) that don't create OVN logical switch ports
-		if podNet.PortName != "" || !isOvnSubnet(podNet.Subnet) {
+		if !isOvnSubnet(podNet.Subnet) {
 			continue
 		}
 
@@ -1705,7 +1791,7 @@ func (c *Controller) syncKubeOvnNet(pod *v1.Pod, podNets []*kubeovnNet) (*v1.Pod
 		}
 	}
 	portsNeedToUnbind := []string{}
-	if c.config.EnablePort && c.portIndexer != nil && pod.UID != "" {
+	if c.config.EnablePort && c.portIndexer != nil && pod.UID != "" && ovs.PodHasPortReference(pod.Annotations) {
 		objs, err := c.portIndexer.ByIndex(IndexPortByBoundPod, string(pod.UID))
 		if err != nil {
 			klog.Errorf("failed to list bound ports for pod %s/%s: %v", pod.Namespace, pod.Name, err)
@@ -2256,6 +2342,7 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 			isDefault := util.IsDefaultNet(pod.Annotations[util.DefaultNetworkAnnotation], attach)
 
 			providerName = fmt.Sprintf("%s.%s.%s", attach.Name, attach.Namespace, util.OvnProvider)
+			portName := pod.Annotations[fmt.Sprintf(util.PortAnnotationTemplate, providerName)]
 			if pod.Annotations[kubevirtv1.MigrationJobNameAnnotation] != "" {
 				allowLiveMigration = true
 			}
@@ -2270,7 +2357,7 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 				}
 			}
 			var subnet *kubeovnv1.Subnet
-			if subnetName == "" {
+			if subnetName == "" && portName == "" {
 				// attachment network not specify subnet, use pod default subnet or namespace subnet
 				subnet, err = c.getPodDefaultSubnet(pod)
 				if err != nil {
@@ -2285,7 +2372,7 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 				}
 				// default subnet may change after pod restart
 				klog.Infof("pod %s/%s attachment network %s use default subnet %s", pod.Namespace, pod.Name, attach.Name, subnet.Name)
-			} else {
+			} else if subnetName != "" {
 				subnet, err = c.subnetsLister.Get(subnetName)
 				if err != nil {
 					klog.Errorf("failed to get subnet %s, %v", subnetName, err)
@@ -2314,6 +2401,7 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 			result = append(result, ret)
 		} else {
 			providerName = fmt.Sprintf("%s.%s", attach.Name, attach.Namespace)
+			matched := false
 			for _, subnet := range subnets {
 				if subnet.Spec.Provider == providerName {
 					result = append(result, &kubeovnNet{
@@ -2323,8 +2411,17 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 						MacRequest:   attach.MacRequest,
 						IPRequest:    strings.Join(attach.IPRequest, ","),
 					})
+					matched = true
 					break
 				}
+			}
+			if !matched && pod.Annotations[fmt.Sprintf(util.PortAnnotationTemplate, providerName)] != "" {
+				result = append(result, &kubeovnNet{
+					Type:         providerTypeIPAM,
+					ProviderName: providerName,
+					MacRequest:   attach.MacRequest,
+					IPRequest:    strings.Join(attach.IPRequest, ","),
+				})
 			}
 		}
 	}
@@ -2377,10 +2474,6 @@ func (c *Controller) acquireAddress(pod *v1.Pod, podNet *kubeovnNet) (string, st
 		}
 		return "", "", mac, podNet.Subnet, nil
 	}
-	if podNet.PortName != "" {
-		return c.acquirePortAddress(pod, podNet)
-	}
-
 	podName := c.getNameByPod(pod)
 	key := fmt.Sprintf("%s/%s", pod.Namespace, podName)
 	portName := ovs.PodNameToPortName(podName, pod.Namespace, podNet.ProviderName)

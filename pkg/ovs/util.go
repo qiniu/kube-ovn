@@ -50,6 +50,19 @@ func PodUsesPort(annotations map[string]string, provider string) bool {
 		annotations[fmt.Sprintf(util.LSPNameAnnotationTemplate, provider)] != ""
 }
 
+// PodHasPortReference reports whether any pod NIC is redirected to a Port CR.
+func PodHasPortReference(annotations map[string]string) bool {
+	for key, value := range annotations {
+		if value == "" {
+			continue
+		}
+		if strings.HasSuffix(key, ".kubernetes.io/port") || strings.HasSuffix(key, ".kubernetes.io/lsp_name") {
+			return true
+		}
+	}
+	return false
+}
+
 func GetLocalnetName(subnet string) string {
 	return "localnet." + subnet
 }

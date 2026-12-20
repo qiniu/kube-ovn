@@ -103,6 +103,9 @@ func (c *OVNNbClient) CreateLogicalSwitchPort(lsName, lspName, ip, mac, podName,
 	var ops []ovsdb.Operation
 	lsp := buildLogicalSwitchPort(lspName, lsName, ip, mac, podName, namespace, portSecurity, securityGroups, vips, enableDHCP, dhcpOptions, vpc)
 	if existingLsp != nil {
+		if owner := existingLsp.ExternalIDs[PortKey]; owner != "" && (namespace != "" || owner != lspName) {
+			return fmt.Errorf("logical switch port %s is already owned by port %s", lspName, owner)
+		}
 		if existingLsp.ExternalIDs[LogicalSwitchKey] == lsName {
 			if err := c.UpdateLogicalSwitchPort(lsp, &lsp.Addresses, &lsp.Dhcpv4Options, &lsp.Dhcpv6Options, &lsp.PortSecurity, &lsp.ExternalIDs); err != nil {
 				klog.Error(err)
