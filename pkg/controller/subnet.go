@@ -1436,7 +1436,7 @@ func (c *Controller) syncDistributedSubnetPortGroupMembers(subnet string) error 
 				pod.Annotations[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, provider)] != subnet {
 				continue
 			}
-			port := ovs.PodNameToPortName(podName, pod.Namespace, provider)
+			port := ovs.PodLSPName(podName, pod.Namespace, provider, pod.Annotations)
 			lsp, err := c.OVNNbClient.GetLogicalSwitchPort(port, true)
 			if err != nil {
 				return err

@@ -68,6 +68,9 @@ const (
 	// IndexPortBySubnet indexes Port resources by their spec.subnet so subnet
 	// readiness and deletion events can wake only the referrers they affect.
 	IndexPortBySubnet = "byPortSubnet"
+	// IndexPodByPort indexes Pods by the Port CR referenced by each NIC.
+	IndexPodByPort      = "byPodPort"
+	IndexPortByBoundPod = "byPortBoundPod"
 
 	// bgpVipIndexName is the informer indexer key used to look up Services by their
 	// ovn.kubernetes.io/bgp-vip annotation value. Shared between controller.go (indexer
@@ -115,6 +118,35 @@ func indexPortBySubnet(obj any) ([]string, error) {
 	return []string{p.Spec.Subnet}, nil
 }
 
+func indexPodByPort(obj any) ([]string, error) {
+	pod, ok := obj.(*corev1.Pod)
+	if !ok {
+		return nil, nil
+	}
+	names := make(map[string]struct{})
+	for key, value := range pod.Annotations {
+		if value == "" {
+			continue
+		}
+		if strings.HasSuffix(key, ".kubernetes.io/port") || strings.HasSuffix(key, ".kubernetes.io/lsp_name") {
+			names[value] = struct{}{}
+		}
+	}
+	result := make([]string, 0, len(names))
+	for name := range names {
+		result = append(result, name)
+	}
+	return result, nil
+}
+
+func indexPortByBoundPod(obj any) ([]string, error) {
+	p, ok := obj.(*kubeovnv1.Port)
+	if !ok || p.Status.BoundPod == nil || p.Status.BoundPod.UID == "" {
+		return nil, nil
+	}
+	return []string{p.Status.BoundPod.UID}, nil
+}
+
 // Controller is kube-ovn main controller that watch ns/pod/node/svc/ep and operate ovn
 type Controller struct {
 	config *Configuration
@@ -136,6 +168,7 @@ type Controller struct {
 
 	podsLister          v1.PodLister
 	podsSynced          cache.InformerSynced
+	podIndexer          cache.Indexer
 	addOrUpdatePodQueue workqueue.TypedRateLimitingInterface[string]
 	deletePodQueue      workqueue.TypedRateLimitingInterface[string]
 	// repairTunnelKeyQueue contains only startup repairs that could not finish
@@ -527,6 +560,9 @@ func Run(ctx context.Context, config *Configuration) {
 	}); err != nil {
 		util.LogFatalAndExit(err, "failed to add bgpVip indexer to service informer")
 	}
+	if err = podInformer.Informer().AddIndexers(cache.Indexers{IndexPodByPort: indexPodByPort}); err != nil {
+		util.LogFatalAndExit(err, "failed to add port indexer to pod informer")
+	}
 	endpointSliceInformer := informerFactory.Discovery().V1().EndpointSlices()
 	deploymentInformer := deployInformerFactory.Apps().V1().Deployments()
 	qosPolicyInformer := kubeovnInformerFactory.Kubeovn().V1().QoSPolicies()
@@ -651,6 +687,7 @@ func Run(ctx context.Context, config *Configuration) {
 
 		podsLister:          podInformer.Lister(),
 		podsSynced:          podInformer.Informer().HasSynced,
+		podIndexer:          podInformer.Informer().GetIndexer(),
 		addOrUpdatePodQueue: newTypedRateLimitingQueue[string]("AddOrUpdatePod", nil),
 		// Repair retries start at 1s instead of the default 5ms, and a global
 		// token bucket caps the aggregate requeue rate: a subnet whose tunnel
@@ -766,7 +803,10 @@ func Run(ctx context.Context, config *Configuration) {
 		controller.portsLister = portInformer.Lister()
 		controller.portsSynced = portInformer.Informer().HasSynced
 		controller.portIndexer = portInformer.Informer().GetIndexer()
-		if err = portInformer.Informer().AddIndexers(cache.Indexers{IndexPortBySubnet: indexPortBySubnet}); err != nil {
+		if err = portInformer.Informer().AddIndexers(cache.Indexers{
+			IndexPortBySubnet:   indexPortBySubnet,
+			IndexPortByBoundPod: indexPortByBoundPod,
+		}); err != nil {
 			util.LogFatalAndExit(err, "failed to add port subnet indexer")
 		}
 	}

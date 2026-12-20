@@ -420,7 +420,7 @@ func ensureRoutedVethPointToPoint(podNetns string, hostVeth *netlink.Veth, hostI
 
 func (c *Controller) reconcileRoutedVethPod(pod *corev1.Pod, eips []string) ([]routedVethMainRouteKey, error) {
 	eth0Provider := inferPodEth0Provider(pod)
-	portName := ovs.PodNameToPortName(pod.Name, pod.Namespace, eth0Provider)
+	portName := ovs.PodLSPName(pod.Name, pod.Namespace, eth0Provider, pod.Annotations)
 	podNetns, err := ovs.GetInterfacePodNs(portName)
 	if err != nil {
 		return nil, fmt.Errorf("get pod netns for %s: %w", portName, err)

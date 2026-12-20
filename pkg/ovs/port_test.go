@@ -1,9 +1,12 @@
 package ovs
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
 func TestBuildLogicalSwitchPortMarksStandalonePort(t *testing.T) {
@@ -22,4 +25,19 @@ func TestBuildLogicalSwitchPortMarksStandalonePort(t *testing.T) {
 	)
 	require.Equal(t, "default/pod", pod.ExternalIDs["pod"])
 	require.Empty(t, pod.ExternalIDs[PortKey])
+}
+
+func TestPodLSPNameRedirectsToSelectedPort(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, "pod.default", PodLSPName("pod", "default", util.OvnProvider, nil))
+	require.Equal(t, "pod.default.ns.ovn", PodLSPName("pod", "default", "ns.ovn", nil))
+
+	annotations := map[string]string{
+		util.PortAnnotation: "selected-port",
+	}
+	require.Equal(t, "selected-port", PodLSPName("pod", "default", util.OvnProvider, annotations))
+	require.True(t, PodUsesPort(annotations, util.OvnProvider))
+
+	annotations[fmt.Sprintf(util.LSPNameAnnotationTemplate, util.OvnProvider)] = "resolved-port"
+	require.Equal(t, "resolved-port", PodLSPName("pod", "default", util.OvnProvider, annotations))
 }

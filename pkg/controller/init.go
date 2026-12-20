@@ -480,6 +480,11 @@ func (c *Controller) InitIPAM() error {
 			if podNet.DisableIPAM {
 				continue
 			}
+			if podNet.PortName != "" {
+				// Port CRs restore their own IPAM key and LSP; a port-backed pod
+				// must not recreate a pod-keyed allocation or IP CR.
+				continue
+			}
 			if pod.Annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, podNet.ProviderName)] == "true" {
 				portName := ovs.PodNameToPortName(podName, pod.Namespace, podNet.ProviderName)
 				ip := pod.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, podNet.ProviderName)]

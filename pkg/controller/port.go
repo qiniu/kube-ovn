@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -46,6 +47,7 @@ func (c *Controller) enqueueAddPort(obj any) {
 		c.updateSubnetStatusQueue.Add(p.Spec.Subnet)
 	}
 	c.addOrUpdatePortQueue.Add(p.Name)
+	c.enqueuePodsByPort(p.Name)
 }
 
 func (c *Controller) enqueueUpdatePort(oldObj, newObj any) {
@@ -64,8 +66,10 @@ func (c *Controller) enqueueUpdatePort(oldObj, newObj any) {
 			c.updateSubnetStatusQueue.Add(newPort.Spec.Subnet)
 		}
 	}
+	c.enqueuePodsByPort(newPort.Name)
 	if oldPort.Generation == newPort.Generation &&
 		oldPort.DeletionTimestamp.IsZero() == newPort.DeletionTimestamp.IsZero() &&
+		reflect.DeepEqual(oldPort.Status.BoundPod, newPort.Status.BoundPod) &&
 		slices.Equal(oldPort.Finalizers, newPort.Finalizers) &&
 		oldPort.Labels[util.SubnetNameLabel] == newPort.Labels[util.SubnetNameLabel] {
 		return
@@ -97,6 +101,30 @@ func (c *Controller) enqueueDelPort(obj any) {
 		// A terminating Subnet may be waiting for this Port to disappear before
 		// its finalizer can be released.
 		c.addOrUpdateSubnetQueue.Add(p.Spec.Subnet)
+	}
+	c.enqueuePodsByPort(p.Name)
+}
+
+func (c *Controller) enqueuePodsByPort(portName string) {
+	if c.podIndexer == nil || c.addOrUpdatePodQueue == nil || portName == "" {
+		return
+	}
+	objs, err := c.podIndexer.ByIndex(IndexPodByPort, portName)
+	if err != nil {
+		klog.Errorf("failed to list pods referencing port %s: %v", portName, err)
+		return
+	}
+	for _, obj := range objs {
+		pod, ok := obj.(*corev1.Pod)
+		if !ok {
+			continue
+		}
+		key, err := cache.MetaNamespaceKeyFunc(pod)
+		if err != nil {
+			klog.Errorf("failed to make key for pod referencing port %s: %v", portName, err)
+			continue
+		}
+		c.addOrUpdatePodQueue.Add(key)
 	}
 }
 
@@ -500,7 +528,7 @@ func (c *Controller) checkPodPortNamesAvailable(podName, namespace string, podNe
 		return nil
 	}
 	for _, podNet := range podNets {
-		if podNet.Type == providerTypeIPAM {
+		if podNet.Type == providerTypeIPAM || podNet.PortName != "" {
 			continue
 		}
 		portName := ovs.PodNameToPortName(podName, namespace, podNet.ProviderName)
@@ -516,6 +544,26 @@ func (c *Controller) checkPodPortNamesAvailable(podName, namespace string, podNe
 func (c *Controller) reconcileDeletePort(p *kubeovnv1.Port) error {
 	if !slices.Contains(p.Finalizers, util.KubeOVNControllerFinalizer) {
 		return nil
+	}
+	current, err := c.config.KubeOvnClient.KubeovnV1().Ports().Get(context.Background(), p.Name, metav1.GetOptions{})
+	if err != nil {
+		if k8serrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	if binding := current.Status.BoundPod; binding != nil {
+		active, err := c.portBindingPodActive(binding)
+		if err != nil {
+			return err
+		}
+		if active {
+			klog.Infof("port %s is still bound to pod %s/%s, keeping finalizer", p.Name, binding.Namespace, binding.Name)
+			return nil
+		}
+		if err = c.patchPortBoundPod(p.Name, nil); err != nil {
+			return err
+		}
 	}
 
 	var oldSGs []string
@@ -593,7 +641,12 @@ func (c *Controller) reconcileDeletePort(p *kubeovnv1.Port) error {
 }
 
 func (c *Controller) patchPortStatus(p *kubeovnv1.Port, status *kubeovnv1.PortStatus) error {
-	payload, err := status.Bytes()
+	// The controller owns allocation and data-plane fields while the pod
+	// reconciler owns status.boundPod. Omitting boundPod from merge patches
+	// keeps a pod binding from being overwritten by a stale lister snapshot.
+	statusCopy := *status
+	statusCopy.BoundPod = nil
+	payload, err := statusCopy.Bytes()
 	if err != nil {
 		return err
 	}
@@ -675,6 +728,9 @@ func (c *Controller) gcPort() error {
 }
 
 func (c *Controller) gcPortEntry(p *kubeovnv1.Port) error {
+	if err := c.clearStalePortBinding(p); err != nil {
+		return err
+	}
 	subnet, err := c.subnetsLister.Get(p.Spec.Subnet)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {

@@ -3186,6 +3186,24 @@ spec:
                 logicalSwitchPort:
                   type: string
                   description: OVN logical switch port name.
+                boundPod:
+                  type: object
+                  description: Active pod NIC consuming this Port.
+                  required:
+                    - namespace
+                    - name
+                    - uid
+                  properties:
+                    namespace:
+                      type: string
+                    name:
+                      type: string
+                    uid:
+                      type: string
+                    provider:
+                      type: string
+                    nodeName:
+                      type: string
                 conditions:
                   type: array
                   description: Conditions represent the latest state of the port.

@@ -434,7 +434,7 @@ func (c *Controller) handleUpdateVirtualParents(key string) error {
 			}
 
 			if podNet.Subnet.Name == cachedVip.Spec.Subnet {
-				portName := ovs.PodNameToPortName(podName, pod.Namespace, podNet.ProviderName)
+				portName := ovs.PodLSPName(podName, pod.Namespace, podNet.ProviderName, pod.Annotations)
 				virtualParents = append(virtualParents, portName)
 				key := cache.MetaObjectToName(pod).String()
 				klog.Infof("enqueue update pod security for %s", key)
