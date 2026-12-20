@@ -790,11 +790,14 @@ func (c *Controller) reconcileAllocateSubnets(pod *v1.Pod, needAllocatePodNets [
 		vmKey = fmt.Sprintf("%s/%s", namespace, vmName)
 	}
 	var vipsMap map[string]string
+	directPodNets := make([]*kubeovnNet, 0, len(needAllocatePodNets))
 	for _, podNet := range needAllocatePodNets {
 		if podNet.PortName == "" {
-			vipsMap = c.getVirtualIPs(pod, needAllocatePodNets)
-			break
+			directPodNets = append(directPodNets, podNet)
 		}
+	}
+	if len(directPodNets) > 0 {
+		vipsMap = c.getVirtualIPs(pod, directPodNets)
 	}
 	var err error
 	// Avoid create lsp for already running pod in ovn-nb when controller restart
@@ -1706,10 +1709,9 @@ func (c *Controller) handleUpdatePodSecurity(key string) error {
 		return err
 	}
 
-	vipsMap := c.getVirtualIPs(pod, podNets)
-
 	// associated with security group
 	directPodNets, _ := splitPodNets(podNets)
+	vipsMap := c.getVirtualIPs(pod, directPodNets)
 	for _, podNet := range directPodNets {
 		// Skip non-OVN subnets (e.g., macvlan) that don't create OVN logical switch ports
 		if !isOvnSubnet(podNet.Subnet) {
