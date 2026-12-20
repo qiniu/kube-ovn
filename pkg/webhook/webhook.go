@@ -56,6 +56,8 @@ func NewValidatingHook(client client.Client, scheme *runtime.Scheme, cache cache
 
 	createHooks[ipGVK] = v.IPCreateHook
 	updateHooks[ipGVK] = v.IPUpdateHook
+	createHooks[portGVK] = v.PortCreateHook
+	updateHooks[portGVK] = v.PortUpdateHook
 
 	createHooks[vipGVK] = v.VipCreateHook
 	updateHooks[vipGVK] = v.VipUpdateHook

@@ -153,6 +153,28 @@ func (c *Controller) calculateUsingIPs(subnet *kubeovnv1.Subnet, podUsedIPs []*k
 	}
 	usingIPs += float64(len(vips))
 
+	if c.portsLister != nil {
+		ports, err := c.portsLister.List(labels.Everything())
+		if err != nil {
+			return 0, err
+		}
+		for _, p := range ports {
+			if p.Spec.Subnet != subnet.Name || p.Status.IPAddress == "" {
+				continue
+			}
+			excluded := false
+			for _, excludeIP := range noGWExcludeIPs {
+				if util.ContainsIPs(excludeIP, p.Status.V4IPAddress) || util.ContainsIPs(excludeIP, p.Status.V6IPAddress) {
+					excluded = true
+					break
+				}
+			}
+			if !excluded {
+				usingIPs++
+			}
+		}
+	}
+
 	eips, err := c.iptablesEipsLister.List(
 		labels.SelectorFromSet(labels.Set{util.SubnetNameLabel: subnet.Name}))
 	if err != nil {

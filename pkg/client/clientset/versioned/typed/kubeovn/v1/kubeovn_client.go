@@ -39,6 +39,7 @@ type KubeovnV1Interface interface {
 	OvnEipsGetter
 	OvnFipsGetter
 	OvnSnatRulesGetter
+	PortsGetter
 	ProviderNetworksGetter
 	QoSPoliciesGetter
 	SecurityGroupsGetter
@@ -99,6 +100,10 @@ func (c *KubeovnV1Client) OvnFips() OvnFipInterface {
 
 func (c *KubeovnV1Client) OvnSnatRules() OvnSnatRuleInterface {
 	return newOvnSnatRules(c)
+}
+
+func (c *KubeovnV1Client) Ports() PortInterface {
+	return newPorts(c)
 }
 
 func (c *KubeovnV1Client) ProviderNetworks() ProviderNetworkInterface {

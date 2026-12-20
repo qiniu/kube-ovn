@@ -32,9 +32,11 @@ import (
 )
 
 func (c *Controller) enqueueAddSubnet(obj any) {
-	key := cache.MetaObjectToName(obj.(*kubeovnv1.Subnet)).String()
+	subnet := obj.(*kubeovnv1.Subnet)
+	key := cache.MetaObjectToName(subnet).String()
 	klog.V(3).Infof("enqueue add subnet %s", key)
 	c.addOrUpdateSubnetQueue.Add(key)
+	c.enqueuePortsBySubnet(subnet.Name)
 }
 
 func (c *Controller) enqueueDeleteSubnet(obj any) {
@@ -56,6 +58,7 @@ func (c *Controller) enqueueDeleteSubnet(obj any) {
 
 	klog.V(3).Infof("enqueue delete subnet %s", subnet.Name)
 	c.deleteSubnetQueue.Add(subnet)
+	c.enqueuePortsBySubnet(subnet.Name)
 }
 
 func readyToRemoveFinalizer(subnet *kubeovnv1.Subnet) bool {
@@ -82,6 +85,12 @@ func (c *Controller) enqueueUpdateSubnet(oldObj, newObj any) {
 	oldSubnet := oldObj.(*kubeovnv1.Subnet)
 	newSubnet := newObj.(*kubeovnv1.Subnet)
 	key := cache.MetaObjectToName(newSubnet).String()
+	if oldSubnet.Generation != newSubnet.Generation ||
+		oldSubnet.Status.IsReady() != newSubnet.Status.IsReady() ||
+		oldSubnet.Status.DHCPv4OptionsUUID != newSubnet.Status.DHCPv4OptionsUUID ||
+		oldSubnet.Status.DHCPv6OptionsUUID != newSubnet.Status.DHCPv6OptionsUUID {
+		c.enqueuePortsBySubnet(newSubnet.Name)
+	}
 
 	if readyToRemoveFinalizer(newSubnet) {
 		klog.Infof("enqueue update subnet %s triggered by ready to remove finalizer", key)
@@ -345,6 +354,15 @@ func (c *Controller) handleSubnetFinalizer(subnet *kubeovnv1.Subnet) (*kubeovnv1
 
 	u2oInterconnIP := subnet.Status.U2OInterconnectionIP
 	if !subnet.DeletionTimestamp.IsZero() && (usingIPs == 0 || (usingIPs == 1 && u2oInterconnIP != "")) {
+		hasPorts, err := c.subnetHasActivePorts(subnet.Name)
+		if err != nil {
+			klog.Errorf("failed to check active ports for subnet %s: %v", subnet.Name, err)
+			return subnet, false, err
+		}
+		if hasPorts {
+			klog.Infof("subnet %s still has active ports, keeping finalizer", subnet.Name)
+			return subnet, false, nil
+		}
 		newSubnet := subnet.DeepCopy()
 		controllerutil.RemoveFinalizer(newSubnet, util.DepreciatedFinalizerName)
 		controllerutil.RemoveFinalizer(newSubnet, util.KubeOVNControllerFinalizer)

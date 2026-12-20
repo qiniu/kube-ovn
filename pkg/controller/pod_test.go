@@ -670,7 +670,7 @@ func TestAcquireAddressWithSpecifiedSubnet(t *testing.T) {
 			})
 			require.NoError(t, err)
 			controller := fakeController.fakeController
-			controller.ipam = newIPAMForTest(tt.subnets)
+			controller.setIPAMForTest(newIPAMForTest(tt.subnets))
 
 			if tt.setupIPAM != nil {
 				tt.setupIPAM(controller)
@@ -740,7 +740,7 @@ func TestReconcileAllocateSubnets_gatedOnTunnelKey(t *testing.T) {
 	})
 	require.NoError(t, err)
 	c := fc.fakeController
-	c.ipam = newIPAMForTest([]*kubeovnv1.Subnet{subnet})
+	c.setIPAMForTest(newIPAMForTest([]*kubeovnv1.Subnet{subnet}))
 
 	podNets, err := c.getPodKubeovnNets(pod)
 	require.NoError(t, err)
@@ -789,7 +789,7 @@ func TestReconcileAllocateSubnets_allowedWhenTunnelKeySynced(t *testing.T) {
 	})
 	require.NoError(t, err)
 	c := fc.fakeController
-	c.ipam = newIPAMForTest([]*kubeovnv1.Subnet{subnet})
+	c.setIPAMForTest(newIPAMForTest([]*kubeovnv1.Subnet{subnet}))
 
 	// The only OVN NB call on the happy path is creating the logical switch port.
 	fc.mockOvnClient.EXPECT().CreateLogicalSwitchPort(
@@ -863,7 +863,7 @@ func TestReconcileAllocateSubnetsUsesResolvedSubnetForTunnelKey(t *testing.T) {
 	})
 	require.NoError(t, err)
 	c := fc.fakeController
-	c.ipam = newIPAMForTest([]*kubeovnv1.Subnet{initialSubnet, resolvedSubnet})
+	c.setIPAMForTest(newIPAMForTest([]*kubeovnv1.Subnet{initialSubnet, resolvedSubnet}))
 
 	fc.mockOvnClient.EXPECT().CreateLogicalSwitchPort(
 		resolvedSubnet.Name, gomock.Any(), "10.0.4.5", gomock.Any(), gomock.Any(), gomock.Any(),
@@ -916,7 +916,7 @@ func TestReconcileAllocateSubnetsOVNVlanKeepsNicAnnotationsWithoutTunnelKey(t *t
 	require.NoError(t, err)
 	c := fc.fakeController
 	c.config.PodNicType = util.VethType
-	c.ipam = newIPAMForTest([]*kubeovnv1.Subnet{subnet})
+	c.setIPAMForTest(newIPAMForTest([]*kubeovnv1.Subnet{subnet}))
 
 	fc.mockOvnClient.EXPECT().CreateLogicalSwitchPort(
 		subnet.Name, gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(),
@@ -970,7 +970,7 @@ func TestReconcileAllocateSubnetsClearsStaleTunnelKeyForNonOVNProvider(t *testin
 	})
 	require.NoError(t, err)
 	c := fc.fakeController
-	c.ipam = newIPAMForTest([]*kubeovnv1.Subnet{subnet})
+	c.setIPAMForTest(newIPAMForTest([]*kubeovnv1.Subnet{subnet}))
 
 	allocated, err := c.reconcileAllocateSubnets(pod, []*kubeovnNet{{
 		Type:         providerTypeIPAM,
@@ -2082,7 +2082,7 @@ func TestDisableIPAMAttachment(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, nets, 1)
 	require.True(t, nets[0].DisableIPAM)
-	c.ipam = nil // No allocator is needed for this attachment.
+	c.setIPAMForTest(nil) // No allocator is needed for this attachment.
 	fc.mockOvnClient.EXPECT().CreateLogicalSwitchPort(subnet.Name, ovs.PodNameToPortName(pod.Name, pod.Namespace, provider), "", mac, pod.Name, pod.Namespace, false, "", "", false, gomock.Any(), "").Return(nil)
 	allocated, err := c.reconcileAllocateSubnets(pod, nets)
 	require.NoError(t, err)
@@ -2168,7 +2168,7 @@ func TestNatGatewayExternalAttachmentIPAM(t *testing.T) {
 			require.Len(t, nets, 1)
 			require.Equal(t, tc.wantNoIP, nets[0].DisableIPAM)
 			if tc.wantNoIP {
-				c.ipam = nil // No allocator may be consulted, even for a single address family.
+				c.setIPAMForTest(nil) // No allocator may be consulted, even for a single address family.
 				v4, v6, mac, _, err := c.acquireAddress(pod, nets[0])
 				require.NoError(t, err)
 				require.Empty(t, v4)

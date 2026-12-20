@@ -22,6 +22,9 @@ const (
 	sgKey                 = "sg"
 )
 
+// PortKey marks a logical switch port owned by a Port CR.
+const PortKey = "port"
+
 // CreateGatewayLogicalSwitch create gateway switch connect external networks
 func (c *OVNNbClient) CreateGatewayLogicalSwitch(lsName, lrName, provider, ip, mac string, vlanID int, chassises ...string) error {
 	lspName := fmt.Sprintf("%s-%s", lsName, lrName)

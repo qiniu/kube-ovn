@@ -33,6 +33,7 @@ import (
 	"github.com/kubeovn/kube-ovn/pkg/ipam"
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
+	portmgr "github.com/kubeovn/kube-ovn/pkg/port"
 	"github.com/kubeovn/kube-ovn/pkg/request"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
@@ -750,6 +751,10 @@ func (c *Controller) reconcileAllocateSubnets(pod *v1.Pod, needAllocatePodNets [
 	podType := getPodType(pod)
 	podName := c.getNameByPod(pod)
 	// todo: isVmPod, getPodType, getNameByPod has duplicated logic
+	if err := c.checkPodPortNamesAvailable(podName, namespace, needAllocatePodNets); err != nil {
+		c.recorder.Eventf(pod, v1.EventTypeWarning, "CreateOVNPortFailed", err.Error())
+		return nil, err
+	}
 
 	var err error
 	var vmKey string
@@ -871,19 +876,29 @@ func (c *Controller) reconcileAllocateSubnets(pod *v1.Pod, needAllocatePodNets [
 			}
 
 			securityGroupAnnotation := pod.Annotations[fmt.Sprintf(util.SecurityGroupAnnotationTemplate, podNet.ProviderName)]
-			if err := c.OVNNbClient.CreateLogicalSwitchPort(subnet.Name, portName, ipStr, mac, podName, pod.Namespace,
-				portSecurity, securityGroupAnnotation, vips, !podNet.DisableIPAM && podNet.Subnet.Spec.EnableDHCP, dhcpOptions, subnet.Spec.Vpc); err != nil {
+			allocation := portmgr.Allocation{
+				PortName:    portName,
+				Subnet:      subnet.Name,
+				V4IPAddress: v4IP,
+				V6IPAddress: v6IP,
+				IPAddress:   ipStr,
+				MACAddress:  mac,
+			}
+			bindOptions := portmgr.BindOptions{
+				PortSecurity:     portSecurity,
+				SecurityGroups:   securityGroupAnnotation,
+				AllowedAddresses: vips,
+				EnableDHCP:       !podNet.DisableIPAM && podNet.Subnet.Spec.EnableDHCP,
+				DHCPOptions:      dhcpOptions,
+				VPC:              subnet.Spec.Vpc,
+				PodName:          podName,
+				Namespace:        pod.Namespace,
+				Layer2Forward:    pod.Annotations[fmt.Sprintf(util.Layer2ForwardAnnotationTemplate, podNet.ProviderName)] == "true",
+			}
+			if err := c.bindPodPort(portName, allocation, bindOptions); err != nil {
 				c.recorder.Eventf(pod, v1.EventTypeWarning, "CreateOVNPortFailed", err.Error())
 				klog.Errorf("%v", err)
 				return nil, err
-			}
-
-			if pod.Annotations[fmt.Sprintf(util.Layer2ForwardAnnotationTemplate, podNet.ProviderName)] == "true" {
-				if err := c.OVNNbClient.EnablePortLayer2forward(portName); err != nil {
-					c.recorder.Eventf(pod, v1.EventTypeWarning, "SetOVNPortL2ForwardFailed", err.Error())
-					klog.Errorf("%v", err)
-					return nil, err
-				}
 			}
 
 			if securityGroupAnnotation != "" || oldSgList != nil {
@@ -1445,11 +1460,11 @@ func (c *Controller) handleDeletePod(key string) (err error) {
 				}
 			}
 		}
-		for _, port := range ports {
+		for _, lsp := range ports {
 			// when lsp is deleted, the port of pod is deleted from any port-group automatically.
-			klog.Infof("delete logical switch port %s", port.Name)
-			if err := c.OVNNbClient.DeleteLogicalSwitchPort(port.Name); err != nil {
-				klog.Errorf("failed to delete lsp %s, %v", port.Name, err)
+			klog.Infof("delete logical switch port %s", lsp.Name)
+			if err := c.portManager.Release(portmgr.ReleaseRequest{PortName: lsp.Name, DeleteLSP: true}); err != nil {
+				klog.Errorf("failed to delete lsp %s, %v", lsp.Name, err)
 				return err
 			}
 		}
@@ -1478,8 +1493,15 @@ func (c *Controller) handleDeletePod(key string) (err error) {
 						return err
 					}
 				}
-				// release ipam address after delete ip CR
-				c.ipam.ReleaseAddressByNic(podKey, portName, podNet.Subnet.Name)
+				// release ipam address after delete ip CR and LSP cleanup
+				if err := c.portManager.Release(portmgr.ReleaseRequest{
+					Key:       podKey,
+					PortName:  portName,
+					Subnet:    podNet.Subnet.Name,
+					ReleaseIP: true,
+				}); err != nil {
+					return err
+				}
 				// Trigger subnet status update after IPAM release
 				// This is needed when IP CR is deleted without finalizer (race condition)
 				c.updateSubnetStatusQueue.Add(podNet.Subnet.Name)
@@ -1635,9 +1657,14 @@ func (c *Controller) syncKubeOvnNet(pod *v1.Pod, podNets []*kubeovnNet) (*v1.Pod
 
 	for _, portNeedDel := range portsNeedToDel {
 		klog.Infof("release port %s for pod %s", portNeedDel, podName)
-		c.ipam.ReleaseAddressByNic(key, portNeedDel, subnetUsedByPort[portNeedDel])
-		if err := c.OVNNbClient.DeleteLogicalSwitchPort(portNeedDel); err != nil {
-			klog.Errorf("failed to delete lsp %s, %v", portNeedDel, err)
+		if err := c.portManager.Release(portmgr.ReleaseRequest{
+			Key:       key,
+			PortName:  portNeedDel,
+			Subnet:    subnetUsedByPort[portNeedDel],
+			DeleteLSP: true,
+			ReleaseIP: true,
+		}); err != nil {
+			klog.Errorf("failed to release port %s, %v", portNeedDel, err)
 			return nil, err
 		}
 		if err := c.config.KubeOvnClient.KubeovnV1().IPs().Delete(context.Background(), portNeedDel, metav1.DeleteOptions{}); err != nil {
@@ -2385,11 +2412,19 @@ func (c *Controller) acquireAddress(pod *v1.Pod, podNet *kubeovnNet) (string, st
 		ippoolStr == "" {
 		var skippedAddrs []string
 		for {
-			ipv4, ipv6, mac, err := c.ipam.GetRandomAddress(key, portName, macPointer, podNet.Subnet.Name, "", skippedAddrs, !podNet.AllowLiveMigration)
+			allocation, err := c.portManager.Allocate(portmgr.AllocateRequest{
+				Key:              key,
+				PortName:         portName,
+				Subnet:           podNet.Subnet.Name,
+				MACAddress:       macPointer,
+				SkippedAddresses: skippedAddrs,
+				CheckConflict:    !podNet.AllowLiveMigration,
+			})
 			if err != nil {
 				klog.Error(err)
 				return "", "", "", podNet.Subnet, err
 			}
+			ipv4, ipv6, mac := allocation.V4IPAddress, allocation.V6IPAddress, allocation.MACAddress
 			ipv4OK, ipv6OK, err := c.validatePodIP(pod.Name, podNet.Subnet.Name, ipv4, ipv6)
 			if err != nil {
 				klog.Error(err)
@@ -2449,11 +2484,20 @@ func (c *Controller) acquireStaticAddressHelper(pod *v1.Pod, podNet *kubeovnNet,
 				return "", "", "", podNet.Subnet, err
 			}
 			for {
-				ipv4, ipv6, mac, err := c.ipam.GetRandomAddress(key, portName, macPointer, pool.Spec.Subnet, ipPool[0], skippedAddrs, !podNet.AllowLiveMigration)
+				allocation, err := c.portManager.Allocate(portmgr.AllocateRequest{
+					Key:              key,
+					PortName:         portName,
+					Subnet:           pool.Spec.Subnet,
+					Pool:             ipPool[0],
+					MACAddress:       macPointer,
+					SkippedAddresses: skippedAddrs,
+					CheckConflict:    !podNet.AllowLiveMigration,
+				})
 				if err != nil {
 					klog.Error(err)
 					return "", "", "", podNet.Subnet, err
 				}
+				ipv4, ipv6, mac := allocation.V4IPAddress, allocation.V6IPAddress, allocation.MACAddress
 				ipv4OK, ipv6OK, err := c.validatePodIP(pod.Name, podNet.Subnet.Name, ipv4, ipv6)
 				if err != nil {
 					klog.Error(err)
@@ -2524,10 +2568,21 @@ func (c *Controller) acquireStaticAddress(key, nicName, ip string, mac *string, 
 		}
 	}
 
-	if v4IP, v6IP, macStr, err = c.ipam.GetStaticAddress(key, nicName, ip, mac, subnet, !liveMigration); err != nil {
+	v4Req, v6Req := util.SplitStringIP(ip)
+	allocation, err := c.portManager.Allocate(portmgr.AllocateRequest{
+		Key:           key,
+		PortName:      nicName,
+		Subnet:        subnet,
+		V4IPAddress:   v4Req,
+		V6IPAddress:   v6Req,
+		MACAddress:    mac,
+		CheckConflict: !liveMigration,
+	})
+	if err != nil {
 		klog.Errorf("failed to get static ip %v, mac %v, subnet %v, err %v", ip, mac, subnet, err)
 		return "", "", "", err
 	}
+	v4IP, v6IP, macStr = allocation.V4IPAddress, allocation.V6IPAddress, allocation.MACAddress
 	return v4IP, v6IP, macStr, nil
 }
 
