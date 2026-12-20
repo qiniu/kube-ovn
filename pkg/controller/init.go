@@ -502,6 +502,27 @@ func (c *Controller) InitIPAM() error {
 			}
 		}
 	}
+	if c.config.EnablePort && c.portsLister != nil {
+		klog.Infof("Init IPAM from port CR")
+		ports, err := c.portsLister.List(labels.Everything())
+		if err != nil {
+			klog.Errorf("failed to list ports: %v", err)
+			return err
+		}
+		for _, p := range ports {
+			if !p.DeletionTimestamp.IsZero() || p.Status.IPAddress == "" {
+				continue
+			}
+			subnet, err := c.subnetsLister.Get(p.Spec.Subnet)
+			if err != nil {
+				klog.Errorf("failed to get subnet %s for port %s: %v", p.Spec.Subnet, p.Name, err)
+				continue
+			}
+			if _, err = c.allocatePort(p, subnet); err != nil {
+				klog.Errorf("failed to init IPAM from port CR %s: %v", p.Name, err)
+			}
+		}
+	}
 
 	klog.Infof("Init IPAM from vip CR")
 	vips, err := c.virtualIpsLister.List(labels.Everything())

@@ -20,6 +20,8 @@ rules:
       - ippools
       - ippools/status
       - ips
+      - ports
+      - ports/status
       - vips
       - vips/status
       - vlans

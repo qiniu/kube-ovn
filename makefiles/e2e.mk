@@ -384,3 +384,15 @@ e2e-vpc-nat-gw-hairpin:
 .PHONY: e2e-ippool-ipcount
 e2e-ippool-ipcount:
 	bash test/e2e/ippool/ipcount_test.sh
+
+# Control-plane tests of independent Port allocation, OVN LSP lifecycle, and
+# Port GC. They need a cluster running a controller with --enable-port=true and
+# skip themselves when the Port CRD or feature flag is absent.
+.PHONY: e2e-port
+e2e-port:
+	bash test/e2e/port/port_test.sh
+	bash test/e2e/port/gc_test.sh
+
+.PHONY: e2e-port-gc
+e2e-port-gc:
+	bash test/e2e/port/gc_test.sh

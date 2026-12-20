@@ -67,9 +67,13 @@ func buildLogicalSwitchPort(lspName, lsName, ip, mac, podName, namespace string,
 		lsp.ExternalIDs["attach-vips"] = "true"
 	}
 
-	// set pod info to external-ids
+	// set pod info to external-ids. A standalone Port CR passes its name as
+	// podName with an empty namespace; mark it so GC and the Port controller can
+	// distinguish it from pod, node, and VIP logical switch ports.
 	if len(podName) != 0 && len(namespace) != 0 {
 		lsp.ExternalIDs["pod"] = namespace + "/" + podName
+	} else if len(podName) != 0 {
+		lsp.ExternalIDs[PortKey] = podName
 	}
 
 	// attach necessary info

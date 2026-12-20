@@ -46,6 +46,8 @@ type Interface interface {
 	OvnFips() OvnFipInformer
 	// OvnSnatRules returns a OvnSnatRuleInformer.
 	OvnSnatRules() OvnSnatRuleInformer
+	// Ports returns a PortInformer.
+	Ports() PortInformer
 	// ProviderNetworks returns a ProviderNetworkInformer.
 	ProviderNetworks() ProviderNetworkInformer
 	// QoSPolicies returns a QoSPolicyInformer.
@@ -134,6 +136,11 @@ func (v *version) OvnFips() OvnFipInformer {
 // OvnSnatRules returns a OvnSnatRuleInformer.
 func (v *version) OvnSnatRules() OvnSnatRuleInformer {
 	return &ovnSnatRuleInformer{factory: v.factory, tweakListOptions: v.tweakListOptions}
+}
+
+// Ports returns a PortInformer.
+func (v *version) Ports() PortInformer {
+	return &portInformer{factory: v.factory, tweakListOptions: v.tweakListOptions}
 }
 
 // ProviderNetworks returns a ProviderNetworkInformer.
