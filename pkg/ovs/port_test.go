@@ -37,6 +37,7 @@ func TestPodLSPNameRedirectsToSelectedPort(t *testing.T) {
 	}
 	require.Equal(t, "selected-port", PodLSPName("pod", "default", util.OvnProvider, annotations))
 	require.True(t, PodUsesPort(annotations, util.OvnProvider))
+	require.True(t, PodHasPortReference(annotations))
 
 	annotations[fmt.Sprintf(util.LSPNameAnnotationTemplate, util.OvnProvider)] = "resolved-port"
 	require.Equal(t, "resolved-port", PodLSPName("pod", "default", util.OvnProvider, annotations))

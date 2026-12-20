@@ -361,3 +361,46 @@ func TestPodPortAnnotationsAreResolvedPerNIC(t *testing.T) {
 	require.Equal(t, "default-port", portsByProvider[util.OvnProvider])
 	require.Equal(t, "attachment-port", portsByProvider["net1.default.ovn"])
 }
+
+func TestPortBackedPodDoesNotDependOnDefaultSubnetAvailability(t *testing.T) {
+	subnet := readyPortTestSubnet("port-only-subnet", "10.0.0.0/24", "10.0.0.1")
+	subnet.Status.V4AvailableIPs = 0
+	const (
+		portName = "pod-port"
+		portIP   = "10.0.0.10"
+		portMAC  = "02:00:00:00:00:10"
+	)
+	port := readyPortForPodBinding(portName, subnet.Name, portIP, portMAC)
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "port-only-pod",
+			Namespace: "default",
+			UID:       "port-only-pod-uid",
+			Annotations: map[string]string{
+				util.PortAnnotation: portName,
+			},
+		},
+		Spec: corev1.PodSpec{NodeName: "node-1"},
+	}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Subnets:    []*kubeovnv1.Subnet{subnet},
+		Ports:      []*kubeovnv1.Port{port},
+		Pods:       []*corev1.Pod{pod},
+		Vpcs:       []*kubeovnv1.Vpc{{ObjectMeta: metav1.ObjectMeta{Name: "ovn-cluster"}, Status: kubeovnv1.VpcStatus{TunnelKey: 1234}}},
+		EnablePort: true,
+	})
+	require.NoError(t, err)
+	c := fc.fakeController
+	addPortTestIPAM(t, c, subnet)
+	_, _, _, err = c.ipam.GetStaticAddress(portAllocationKey(portName), portName, portIP, ptrTo(portMAC), subnet.Name, true)
+	require.NoError(t, err)
+
+	podNets, err := c.getPodKubeovnNets(pod)
+	require.NoError(t, err)
+	require.Len(t, podNets, 1)
+	require.Equal(t, portName, podNets[0].PortName)
+	updated, err := c.reconcileAllocateSubnets(pod, podNets)
+	require.NoError(t, err)
+	require.Equal(t, portIP, updated.Annotations[util.IPAddressAnnotation])
+	require.Equal(t, subnet.Name, updated.Annotations[util.LogicalSwitchAnnotation])
+}

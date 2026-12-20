@@ -505,37 +505,31 @@ func (c *Controller) checkPortIPCRNameAvailable(p *kubeovnv1.Port) error {
 	return nil
 }
 
-// bindPodPort serializes pod LSP programming with the Port CR controller. Both
-// paths use the same LSP name, so the lock plus the Port CR lookup prevents one
-// controller from moving a logical switch port owned by the other.
-func (c *Controller) bindPodPort(portName string, allocation port.Allocation, opts port.BindOptions) error {
+// bindDirectPodPort handles the legacy pod-to-LSP path. It does not consult
+// the Port CRD; the only coordination with a redirected Port is the shared LSP
+// name lock and the OVN ownership marker enforced by CreateLogicalSwitchPort.
+func (c *Controller) bindDirectPodPort(portName string, allocation port.Allocation, opts port.BindOptions) error {
 	if c.portKeyMutex != nil {
 		c.portKeyMutex.LockKey(portName)
 		defer func() { _ = c.portKeyMutex.UnlockKey(portName) }()
 	}
-	if c.config != nil && c.config.EnablePort && c.portsLister != nil {
-		if _, err := c.portsLister.Get(portName); err == nil {
-			return fmt.Errorf("logical switch port name %s is already used by a port resource", portName)
-		} else if !k8serrors.IsNotFound(err) {
-			return err
-		}
-	}
 	return c.portManager.Bind(allocation, opts)
 }
 
-func (c *Controller) checkPodPortNamesAvailable(podName, namespace string, podNets []*kubeovnNet) error {
-	if c.config == nil || !c.config.EnablePort || c.portsLister == nil {
+// ensureDirectPodLSPNameAvailable protects the legacy pod flow from colliding
+// with an existing Port-owned LSP before it allocates IPAM state. The Port CRD
+// itself is never consulted; only OVN ownership metadata is checked.
+func (c *Controller) ensureDirectPodLSPNameAvailable(portName string) error {
+	if c.config == nil || !c.config.EnablePort || portName == "" {
 		return nil
 	}
-	for _, podNet := range podNets {
-		if podNet.Type == providerTypeIPAM || podNet.PortName != "" {
-			continue
-		}
-		portName := ovs.PodNameToPortName(podName, namespace, podNet.ProviderName)
-		if _, err := c.portsLister.Get(portName); err == nil {
-			return fmt.Errorf("logical switch port name %s is already used by a port resource", portName)
-		} else if !k8serrors.IsNotFound(err) {
-			return err
+	existing, err := c.OVNNbClient.GetLogicalSwitchPort(portName, true)
+	if err != nil {
+		return err
+	}
+	if existing != nil {
+		if owner := existing.ExternalIDs[ovs.PortKey]; owner != "" {
+			return fmt.Errorf("logical switch port %s is already owned by port %s", portName, owner)
 		}
 	}
 	return nil
