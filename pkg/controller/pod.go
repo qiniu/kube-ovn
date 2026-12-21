@@ -460,7 +460,14 @@ func (c *Controller) getPodKubeovnNets(pod *v1.Pod) ([]*kubeovnNet, error) {
 		if pod.Annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, podNet.ProviderName)] == "true" {
 			// Once allocated, the resolved LSP name is authoritative and keeps a
 			// later annotation edit from moving a live pod to another Port.
-			portName = pod.Annotations[fmt.Sprintf(util.LSPNameAnnotationTemplate, podNet.ProviderName)]
+			if lspName := pod.Annotations[fmt.Sprintf(util.LSPNameAnnotationTemplate, podNet.ProviderName)]; lspName != "" {
+				portName = lspName
+			} else if portName != "" && !c.portBoundToPod(portName, pod, podNet.ProviderName) {
+				// Non-OVN ports do not have an LSP annotation. Confirm the
+				// selection through the binding so a direct pod that merely
+				// gained a port annotation is not converted in place.
+				portName = ""
+			}
 		}
 		if portName == "" {
 			continue
@@ -471,6 +478,17 @@ func (c *Controller) getPodKubeovnNets(pod *v1.Pod) ([]*kubeovnNet, error) {
 		podNet.PortName = portName
 	}
 	return podNets, nil
+}
+
+func (c *Controller) portBoundToPod(portName string, pod *v1.Pod, provider string) bool {
+	if portName == "" || pod == nil || c.portsLister == nil {
+		return false
+	}
+	port, err := c.portsLister.Get(portName)
+	if err != nil {
+		return false
+	}
+	return portBoundPodMatches(port.Status.BoundPod, pod, provider)
 }
 
 func (c *Controller) getPodKubeovnNetsBase(pod *v1.Pod) ([]*kubeovnNet, error) {
@@ -487,9 +505,22 @@ func (c *Controller) getPodKubeovnNetsBase(pod *v1.Pod) ([]*kubeovnNet, error) {
 		return podNets, nil
 	}
 
+	// A default-network Port selection must not depend on a default subnet or
+	// free addresses being available. After allocation, load the subnet that
+	// was recorded on the pod so routing, policy and inspection see it.
 	defaultPortSelected := pod.Annotations[util.PortAnnotation] != "" && pod.Annotations[util.DefaultNetworkAnnotation] == ""
 	var defaultSubnet *kubeovnv1.Subnet
-	if !defaultPortSelected {
+	if defaultPortSelected {
+		if pod.Annotations[util.AllocatedAnnotation] == "true" {
+			if lsName := pod.Annotations[util.LogicalSwitchAnnotation]; lsName != "" {
+				defaultSubnet, err = c.subnetsLister.Get(lsName)
+				if err != nil {
+					klog.Errorf("failed to get subnet %s: %v", lsName, err)
+					return nil, err
+				}
+			}
+		}
+	} else {
 		defaultSubnet, err = c.getPodDefaultSubnet(pod)
 		if err != nil {
 			klog.Error(err)
@@ -1332,7 +1363,7 @@ func (c *Controller) reconcileRouteSubnets(pod *v1.Pod, needRoutePodNets []*kube
 							klog.Errorf("failed to delete nat rules: %v", err)
 						}
 					} else if util.CheckProtocol(eip) == util.CheckProtocol(ipStr) {
-						if err = c.OVNNbClient.UpdateDnatAndSnat(c.config.ClusterRouter, eip, ipStr, fmt.Sprintf("%s.%s", podName, pod.Namespace), pod.Annotations[util.MacAddressAnnotation], c.ExternalGatewayType); err != nil {
+						if err = c.OVNNbClient.UpdateDnatAndSnat(c.config.ClusterRouter, eip, ipStr, portName, pod.Annotations[util.MacAddressAnnotation], c.ExternalGatewayType); err != nil {
 							klog.Errorf("failed to add nat rules, %v", err)
 							return err
 						}
@@ -1534,53 +1565,8 @@ func (c *Controller) handleDeletePod(key string) (err error) {
 			}
 		}
 	} else {
-		if len(ports) != 0 {
-			addresses := c.ipam.GetPodAddress(podKey)
-			for _, address := range addresses {
-				if strings.TrimSpace(address.IP) == "" {
-					continue
-				}
-				subnet, err := c.subnetsLister.Get(address.Subnet.Name)
-				if k8serrors.IsNotFound(err) {
-					continue
-				} else if err != nil {
-					klog.Error(err)
-					return err
-				}
-				vpc, err := c.vpcsLister.Get(subnet.Spec.Vpc)
-				if k8serrors.IsNotFound(err) {
-					continue
-				} else if err != nil {
-					klog.Error(err)
-					return err
-				}
-
-				ipSuffix := "ip4"
-				if util.CheckProtocol(address.IP) == kubeovnv1.ProtocolIPv6 {
-					ipSuffix = "ip6"
-				}
-				if err = c.deletePolicyRouteFromVpc(
-					vpc.Name,
-					util.NorthGatewayRoutePolicyPriority,
-					fmt.Sprintf("%s.src == %s", ipSuffix, address.IP),
-				); err != nil {
-					klog.Errorf("failed to delete static route, %v", err)
-					return err
-				}
-
-				if c.config.EnableEipSnat {
-					if pod.Annotations[util.EipAnnotation] != "" {
-						if err = c.OVNNbClient.DeleteNat(c.config.ClusterRouter, ovnnb.NATTypeDNATAndSNAT, pod.Annotations[util.EipAnnotation], address.IP); err != nil {
-							klog.Errorf("failed to delete nat rules: %v", err)
-						}
-					}
-					if pod.Annotations[util.SnatAnnotation] != "" {
-						if err = c.OVNNbClient.DeleteNat(c.config.ClusterRouter, ovnnb.NATTypeSNAT, "", address.IP); err != nil {
-							klog.Errorf("failed to delete nat rules: %v", err)
-						}
-					}
-				}
-			}
+		if err = c.cleanupPodRouteAndNATs(pod, podKey, redirectedPodNets); err != nil {
+			return err
 		}
 		for _, lsp := range ports {
 			// when lsp is deleted, the port of pod is deleted from any port-group automatically.
@@ -1629,8 +1615,12 @@ func (c *Controller) handleDeletePod(key string) (err error) {
 				c.updateSubnetStatusQueue.Add(podNet.Subnet.Name)
 			}
 		}
-		if pod.Annotations[util.VipAnnotation] != "" {
-			if err = c.releaseVip(pod.Annotations[util.VipAnnotation]); err != nil {
+		if vipName := pod.Annotations[util.VipAnnotation]; vipName != "" && len(directPodNets) != 0 {
+			owners := make([]string, 0, len(directPodNets))
+			for _, podNet := range directPodNets {
+				owners = append(owners, ovs.PodNameToPortName(podName, pod.Namespace, podNet.ProviderName))
+			}
+			if err = c.releaseVip(vipName, owners...); err != nil {
 				klog.Errorf("failed to clean label from vip %s, %v", pod.Annotations[util.VipAnnotation], err)
 				return err
 			}
@@ -1655,6 +1645,87 @@ func (c *Controller) handleDeletePod(key string) (err error) {
 			for sgName := range strings.SplitSeq(securityGroups, ",") {
 				if sgName != "" {
 					c.syncSgPortsQueue.Add(sgName)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// cleanupPodRouteAndNATs removes per-pod OVN routing and NAT state. A
+// Port-backed NIC does not own a pod-keyed IPAM allocation, so its addresses
+// must be collected from the resolved pod annotations as well.
+func (c *Controller) cleanupPodRouteAndNATs(pod *v1.Pod, podKey string, redirectedPodNets []*kubeovnNet) error {
+	type address struct {
+		ip, subnet string
+	}
+	addresses := make([]address, 0)
+	for _, item := range c.ipam.GetPodAddress(podKey) {
+		if strings.TrimSpace(item.IP) != "" && item.Subnet != nil {
+			addresses = append(addresses, address{ip: item.IP, subnet: item.Subnet.Name})
+		}
+	}
+	for _, podNet := range redirectedPodNets {
+		if podNet == nil {
+			continue
+		}
+		subnetName := ""
+		if podNet.Subnet != nil {
+			subnetName = podNet.Subnet.Name
+		} else {
+			subnetName = pod.Annotations[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, podNet.ProviderName)]
+		}
+		if subnetName == "" {
+			continue
+		}
+		for ip := range strings.SplitSeq(pod.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, podNet.ProviderName)], ",") {
+			if ip = strings.TrimSpace(ip); ip != "" {
+				addresses = append(addresses, address{ip: ip, subnet: subnetName})
+			}
+		}
+	}
+
+	for _, item := range addresses {
+		subnet, err := c.subnetsLister.Get(item.subnet)
+		if k8serrors.IsNotFound(err) {
+			continue
+		} else if err != nil {
+			klog.Error(err)
+			return err
+		}
+		if !isOvnSubnet(subnet) {
+			continue
+		}
+		vpc, err := c.vpcsLister.Get(subnet.Spec.Vpc)
+		if k8serrors.IsNotFound(err) {
+			continue
+		} else if err != nil {
+			klog.Error(err)
+			return err
+		}
+
+		ipSuffix := "ip4"
+		if util.CheckProtocol(item.ip) == kubeovnv1.ProtocolIPv6 {
+			ipSuffix = "ip6"
+		}
+		if err = c.deletePolicyRouteFromVpc(
+			vpc.Name,
+			util.NorthGatewayRoutePolicyPriority,
+			fmt.Sprintf("%s.src == %s", ipSuffix, item.ip),
+		); err != nil {
+			klog.Errorf("failed to delete static route, %v", err)
+			return err
+		}
+
+		if c.config.EnableEipSnat {
+			if eip := pod.Annotations[util.EipAnnotation]; eip != "" {
+				if err = c.OVNNbClient.DeleteNat(c.config.ClusterRouter, ovnnb.NATTypeDNATAndSNAT, eip, item.ip); err != nil {
+					klog.Errorf("failed to delete nat rules: %v", err)
+				}
+			}
+			if pod.Annotations[util.SnatAnnotation] != "" {
+				if err = c.OVNNbClient.DeleteNat(c.config.ClusterRouter, ovnnb.NATTypeSNAT, "", item.ip); err != nil {
+					klog.Errorf("failed to delete nat rules: %v", err)
 				}
 			}
 		}
@@ -1761,7 +1832,12 @@ func (c *Controller) syncKubeOvnNet(pod *v1.Pod, podNets []*kubeovnNet) (*v1.Pod
 	subnetUsedByPort := make(map[string]string)
 
 	for _, podNet := range podNets {
-		portName := ovs.PodLSPName(podName, pod.Namespace, podNet.ProviderName, pod.Annotations)
+		portName := ovs.PodNameToPortName(podName, pod.Namespace, podNet.ProviderName)
+		if podNet.PortName != "" {
+			// Use the identity resolved for allocation. Raw annotations may have
+			// changed after the pod was already bound to a Port.
+			portName = podNet.PortName
+		}
 		targetPortNameList.Add(portName)
 		if podNet.IPRequest != "" {
 			klog.Infof("pod %s/%s use custom IP %s for provider %s", pod.Namespace, pod.Name, podNet.IPRequest, podNet.ProviderName)

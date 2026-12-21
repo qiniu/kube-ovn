@@ -230,3 +230,23 @@ func TestPortUpdateHookAllowsMetadataChanges(t *testing.T) {
 	resp := hook.PortUpdateHook(context.Background(), updateRequest(t, oldPort, newPort))
 	require.True(t, resp.Allowed, resp.Result.Message)
 }
+
+func TestPortUpdateHookAllowsFinalizerRemovalWithoutLiveSubnet(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, ovnv1.AddToScheme(scheme))
+	now := metav1.Now()
+	oldPort := &ovnv1.Port{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "deleting-port",
+			DeletionTimestamp: &now,
+			Finalizers:        []string{"kubeovn.io/controller"},
+		},
+		Spec: ovnv1.PortSpec{Subnet: "already-deleted-subnet"},
+	}
+	newPort := oldPort.DeepCopy()
+	newPort.Finalizers = nil
+	hook := &ValidatingHook{decoder: admission.NewDecoder(scheme)}
+
+	resp := hook.PortUpdateHook(context.Background(), updateRequest(t, oldPort, newPort))
+	require.True(t, resp.Allowed, resp.Result.Message)
+}

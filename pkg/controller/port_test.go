@@ -644,6 +644,48 @@ func TestReconcileDeletePortCleansDataPlaneBeforeIPAM(t *testing.T) {
 	require.Positive(t, c.updateSubnetStatusQueue.Len())
 }
 
+func TestReconcileDeletePortReleasesSpecSubnetWhenLSPDrifted(t *testing.T) {
+	subnet := readyPortTestSubnet("port-subnet", "10.0.0.0/24", "10.0.0.1")
+	now := metav1.Now()
+	const mac = "02:00:00:00:00:22"
+	p := &kubeovnv1.Port{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "drifted-port",
+			DeletionTimestamp: &now,
+			Finalizers:        []string{util.KubeOVNControllerFinalizer},
+		},
+		Spec: kubeovnv1.PortSpec{Subnet: subnet.Name},
+		Status: kubeovnv1.PortStatus{
+			Phase:       kubeovnv1.PortPhaseReady,
+			V4IPAddress: "10.0.0.2",
+			IPAddress:   "10.0.0.2",
+			MACAddress:  mac,
+		},
+	}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Subnets:    []*kubeovnv1.Subnet{subnet},
+		Ports:      []*kubeovnv1.Port{p},
+		EnablePort: true,
+	})
+	require.NoError(t, err)
+	c := fc.fakeController
+	addPortTestIPAM(t, c, subnet)
+	_, _, _, err = c.ipam.GetStaticAddress(portAllocationKey(p.Name), p.Name, "10.0.0.2", ptrTo(mac), subnet.Name, true)
+	require.NoError(t, err)
+
+	fc.mockOvnClient.EXPECT().GetLogicalSwitchPort(p.Name, true).Return(&ovnnb.LogicalSwitchPort{
+		Name: p.Name,
+		ExternalIDs: map[string]string{
+			ovs.LogicalSwitchKey: "drifted-subnet",
+			ovs.PortKey:          p.Name,
+		},
+	}, nil)
+	fc.mockOvnClient.EXPECT().DeleteLogicalSwitchPort(p.Name).Return(nil)
+
+	require.NoError(t, c.handleAddOrUpdatePort(p.Name))
+	require.Empty(t, c.ipam.GetPodAddress(portAllocationKey(p.Name)))
+}
+
 func TestReconcileDeletePortKeepsIPAMWhenLSPDeleteFails(t *testing.T) {
 	subnet := readyPortTestSubnet("port-subnet", "10.0.0.0/24", "10.0.0.1")
 	now := metav1.Now()
@@ -761,6 +803,7 @@ func TestGcPortReleasesStalePortIPAM(t *testing.T) {
 
 	require.NoError(t, c.gcPort())
 	require.Empty(t, c.ipam.GetPodAddress(portAllocationKey("stale-port")))
+	require.Equal(t, 1, c.updateSubnetStatusQueue.Len(), "stale IPAM release must refresh subnet accounting")
 }
 
 func TestReleaseStalePortAllocationChecksAuthoritativePort(t *testing.T) {

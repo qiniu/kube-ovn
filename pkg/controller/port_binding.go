@@ -195,6 +195,11 @@ func (c *Controller) clearStalePortBinding(port *kubeovnv1.Port) error {
 	if err != nil || active {
 		return err
 	}
+	if c.OVNNbClient != nil {
+		if err = c.OVNNbClient.RemovePortFromPortGroups(current.Name); err != nil {
+			return fmt.Errorf("remove stale port %s from port groups: %w", current.Name, err)
+		}
+	}
 	return c.patchPortBoundPod(port.Name, nil)
 }
 
