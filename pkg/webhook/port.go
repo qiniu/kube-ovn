@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"reflect"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -45,6 +46,12 @@ func (v *ValidatingHook) PortUpdateHook(ctx context.Context, req admission.Reque
 		newPort.Spec.V6IPAddress != oldPort.Spec.V6IPAddress ||
 		newPort.Spec.MACAddress != oldPort.Spec.MACAddress {
 		return ctrlwebhook.Errored(http.StatusBadRequest, errors.New("port address fields are immutable"))
+	}
+	// Port finalizer removal and other metadata updates must remain possible
+	// even after the referenced subnet has disappeared or started terminating.
+	// Only validate the spec when it actually changes.
+	if !newPort.DeletionTimestamp.IsZero() || reflect.DeepEqual(oldPort.Spec, newPort.Spec) {
+		return ctrlwebhook.Allowed("by pass")
 	}
 	if err := v.ValidatePort(ctx, &newPort); err != nil {
 		return ctrlwebhook.Errored(http.StatusBadRequest, err)

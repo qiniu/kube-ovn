@@ -563,7 +563,7 @@ func (c *Controller) podReuseVip(vipName, portName string, keepVIP bool) error {
 	return nil
 }
 
-func (c *Controller) releaseVip(key string) error {
+func (c *Controller) releaseVip(key string, owners ...string) error {
 	// clean vip label when pod delete
 	oriVip, err := c.virtualIpsLister.Get(key)
 	if err != nil {
@@ -577,6 +577,9 @@ func (c *Controller) releaseVip(key string) error {
 	var needUpdateLabel bool
 	var op string
 	if vip.Labels[util.IPReservedLabel] == "" {
+		return nil
+	}
+	if len(owners) != 0 && !slices.Contains(owners, vip.Labels[util.IPReservedLabel]) {
 		return nil
 	}
 	op = "replace"

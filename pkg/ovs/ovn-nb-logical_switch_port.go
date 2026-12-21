@@ -72,7 +72,7 @@ func buildLogicalSwitchPort(lspName, lsName, ip, mac, podName, namespace string,
 	// distinguish it from pod, node, and VIP logical switch ports.
 	if len(podName) != 0 && len(namespace) != 0 {
 		lsp.ExternalIDs["pod"] = namespace + "/" + podName
-	} else if len(podName) != 0 {
+	} else if len(podName) != 0 && podName == lspName {
 		lsp.ExternalIDs[PortKey] = podName
 	}
 

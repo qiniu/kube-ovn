@@ -29,6 +29,7 @@ CONFLICT_POD=${CONFLICT_POD:-port-e2e-conflict-pod}
 CONFLICT_POD_PORT=${CONFLICT_POD_PORT:-$CONFLICT_POD.$NS}
 PORT_POD=${PORT_POD:-port-e2e-port-pod}
 PORT_POD_2=${PORT_POD_2:-port-e2e-port-pod-2}
+PORT_POD_CONFLICT=${PORT_POD_CONFLICT:-port-e2e-port-pod-conflict}
 STATIC_IP=${STATIC_IP:-10.80.0.10}
 STATIC_MAC=${STATIC_MAC:-02:00:00:00:00:aa}
 TIMEOUT=${TIMEOUT:-120}
@@ -38,7 +39,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 step() { echo "== $*"; }
 
 cleanup() {
-  kubectl delete pod "$POD" "$CONFLICT_POD" "$PORT_POD" "$PORT_POD_2" -n "$NS" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  kubectl delete pod "$POD" "$CONFLICT_POD" "$PORT_POD" "$PORT_POD_2" "$PORT_POD_CONFLICT" -n "$NS" --ignore-not-found --wait=false >/dev/null 2>&1 || true
   kubectl delete port "$INVALID_PORT" "$DYNAMIC_PORT" "$STATIC_PORT" "$REUSE_PORT" "$POOL_PORT" "$GATEWAY_PORT" "$CONFLICT_PORT" "$CONFLICT_POD_PORT" "$PORT_POD_PORT" --ignore-not-found --timeout=60s >/dev/null 2>&1 || true
   kubectl delete ippool "$POOL" --ignore-not-found --timeout=60s >/dev/null 2>&1 || true
   kubectl delete ns "$NS" --ignore-not-found --timeout=60s >/dev/null 2>&1 || true
@@ -94,6 +95,9 @@ lspBound() {
 }
 podPortConflictEvent() {
   kubectl get events -n "$NS" --field-selector "involvedObject.name=$CONFLICT_POD,reason=CreateOVNPortFailed" -o name 2>/dev/null | grep -q .
+}
+podAcquireAddressFailedEvent() {
+  kubectl get events -n "$NS" --field-selector "involvedObject.name=$1,reason=AcquireAddressFailed" -o name 2>/dev/null | grep -q .
 }
 
 cleanup
@@ -333,6 +337,28 @@ if kubectl get ip "$PORT_POD_PORT" >/dev/null 2>&1; then
   fail "a port-backed pod must not convert the Port into an IP CR"
 fi
 waitFor "subnet usage after pod redirection" subnetUsingIPs 3
+
+step "a bound Port cannot be claimed by a second pod"
+kubectl apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: $PORT_POD_CONFLICT
+  namespace: $NS
+  annotations:
+    ovn.kubernetes.io/port: $PORT_POD_PORT
+spec:
+  containers:
+  - name: pause
+    image: $TEST_IMAGE
+    command: ["sleep", "3600"]
+  terminationGracePeriodSeconds: 0
+EOF
+waitFor "conflicting port-backed pod rejection" podAcquireAddressFailedEvent "$PORT_POD_CONFLICT"
+[ -z "$(kubectl get pod "$PORT_POD_CONFLICT" -n "$NS" -o jsonpath='{.metadata.annotations.ovn\.kubernetes\.io/ip_address}' 2>/dev/null)" ] || fail "a second pod received the already-bound Port address"
+waitFor "Port $PORT_POD_PORT to remain bound to $PORT_POD" portBoundTo "$PORT_POD_PORT" "$PORT_POD"
+kubectl delete pod "$PORT_POD_CONFLICT" -n "$NS" --timeout=60s >/dev/null
+waitFor "conflicting port-backed pod removal" podGone "$PORT_POD_CONFLICT"
 
 kubectl delete pod "$PORT_POD" -n "$NS" --timeout=60s >/dev/null
 waitFor "port-backed pod $PORT_POD removal" podGone "$PORT_POD"

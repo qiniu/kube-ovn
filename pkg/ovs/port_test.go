@@ -18,6 +18,7 @@ func TestBuildLogicalSwitchPortMarksStandalonePort(t *testing.T) {
 	)
 	require.Equal(t, "vm-port", standalone.ExternalIDs[PortKey])
 	require.NotContains(t, standalone.ExternalIDs["pod"], "vm-port")
+	require.Empty(t, standalone.ExternalIDs["pod"])
 
 	pod := buildLogicalSwitchPort(
 		"pod.default", "subnet", "10.0.0.3", "02:00:00:00:00:03",
@@ -25,6 +26,15 @@ func TestBuildLogicalSwitchPortMarksStandalonePort(t *testing.T) {
 	)
 	require.Equal(t, "default/pod", pod.ExternalIDs["pod"])
 	require.Empty(t, pod.ExternalIDs[PortKey])
+
+	// Some legacy VIPs may carry an empty namespace while their LSP name is
+	// the pod-formatted VIP port name. Only the one-to-one standalone Port
+	// marker (port name == LSP name) belongs to the Port CR lifecycle.
+	vip := buildLogicalSwitchPort(
+		"lb-vip.", "subnet", "10.0.0.4", "02:00:00:00:00:04",
+		"lb-vip", "", false, "", "", false, nil, "ovn-cluster",
+	)
+	require.Empty(t, vip.ExternalIDs[PortKey])
 }
 
 func TestPodLSPNameRedirectsToSelectedPort(t *testing.T) {

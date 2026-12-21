@@ -590,14 +590,20 @@ func (c *Controller) reconcileDeletePort(p *kubeovnv1.Port) error {
 
 	// Release IPAM only after the data plane is gone. ReleaseByKey covers an
 	// allocation whose LSP was already missing and is a no-op when absent.
-	if err = c.portManager.Release(port.ReleaseRequest{
-		Key:          portAllocationKey(p.Name),
-		PortName:     p.Name,
-		Subnet:       releaseSubnet,
-		ReleaseIP:    true,
-		ReleaseByKey: true,
-	}); err != nil {
-		return err
+	releaseSubnets := []string{p.Spec.Subnet}
+	if releaseSubnet != "" && !slices.Contains(releaseSubnets, releaseSubnet) {
+		releaseSubnets = append(releaseSubnets, releaseSubnet)
+	}
+	for _, subnet := range releaseSubnets {
+		if err = c.portManager.Release(port.ReleaseRequest{
+			Key:          portAllocationKey(p.Name),
+			PortName:     p.Name,
+			Subnet:       subnet,
+			ReleaseIP:    true,
+			ReleaseByKey: true,
+		}); err != nil {
+			return err
+		}
 	}
 
 	if c.updateSubnetStatusQueue != nil {
@@ -869,10 +875,21 @@ func (c *Controller) releaseStalePortAllocation(key, portName string) error {
 	} else if !k8serrors.IsNotFound(err) {
 		return err
 	}
-	return c.portManager.Release(port.ReleaseRequest{
+	addresses := c.ipam.GetPodAddress(key)
+	if err := c.portManager.Release(port.ReleaseRequest{
 		Key:          key,
 		PortName:     portName,
 		ReleaseIP:    true,
 		ReleaseByKey: true,
-	})
+	}); err != nil {
+		return err
+	}
+	if c.updateSubnetStatusQueue != nil {
+		for _, address := range addresses {
+			if address.Subnet != nil {
+				c.updateSubnetStatusQueue.Add(address.Subnet.Name)
+			}
+		}
+	}
+	return nil
 }
