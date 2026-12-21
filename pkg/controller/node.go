@@ -812,7 +812,7 @@ func (c *Controller) fetchPodsOnNode(nodeName string, pods []*v1.Pod) ([]string,
 			}
 
 			if pod.Annotations != nil && pod.Annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, podNet.ProviderName)] == "true" {
-				ports = append(ports, ovs.PodNameToPortName(podName, pod.Namespace, podNet.ProviderName))
+				ports = append(ports, ovs.PodLSPName(podName, pod.Namespace, podNet.ProviderName, pod.Annotations))
 			}
 		}
 	}

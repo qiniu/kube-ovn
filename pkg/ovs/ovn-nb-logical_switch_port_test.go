@@ -227,6 +227,14 @@ func (suite *OvnClientTestSuite) testCreateLogicalSwitchPort() {
 		require.NoError(t, err)
 	})
 
+	t.Run("reject pod flow overwriting Port-owned logical switch port", func(t *testing.T) {
+		lspName := "test-create-lsp-port-owned"
+		require.NoError(t, nbClient.CreateLogicalSwitchPort(lsName, lspName, ips, mac, lspName, "", false, "", "", false, nil, "ovn-cluster"))
+		err = nbClient.CreateLogicalSwitchPort(lsName, lspName, ips, mac, podName, podNamespace, true, "", "", false, nil, "ovn-cluster")
+		require.ErrorContains(t, err, "already owned by port "+lspName)
+		require.NoError(t, nbClient.CreateLogicalSwitchPort(lsName, lspName, ips, mac, lspName, "", false, "", "", false, nil, "ovn-cluster"))
+	})
+
 	t.Run("failed client create logical switch port op error", func(t *testing.T) {
 		lspName := "create logical switch port op"
 		sgs := "sg,sg1"

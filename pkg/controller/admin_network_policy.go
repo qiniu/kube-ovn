@@ -631,7 +631,7 @@ func (c *Controller) fetchPods(nsSelector, podSelector labels.Selector) ([]strin
 				}
 
 				if pod.Annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, podNet.ProviderName)] == "true" {
-					ports = append(ports, ovs.PodNameToPortName(podName, pod.Namespace, podNet.ProviderName))
+					ports = append(ports, ovs.PodLSPName(podName, pod.Namespace, podNet.ProviderName, pod.Annotations))
 
 					podIPAnnotation := pod.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, podNet.ProviderName)]
 					podIPs := strings.SplitSeq(podIPAnnotation, ",")

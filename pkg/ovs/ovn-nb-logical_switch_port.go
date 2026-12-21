@@ -67,9 +67,13 @@ func buildLogicalSwitchPort(lspName, lsName, ip, mac, podName, namespace string,
 		lsp.ExternalIDs["attach-vips"] = "true"
 	}
 
-	// set pod info to external-ids
+	// set pod info to external-ids. A standalone Port CR passes its name as
+	// podName with an empty namespace; mark it so GC and the Port controller can
+	// distinguish it from pod, node, and VIP logical switch ports.
 	if len(podName) != 0 && len(namespace) != 0 {
 		lsp.ExternalIDs["pod"] = namespace + "/" + podName
+	} else if len(podName) != 0 && podName == lspName {
+		lsp.ExternalIDs[PortKey] = podName
 	}
 
 	// attach necessary info
@@ -99,6 +103,9 @@ func (c *OVNNbClient) CreateLogicalSwitchPort(lsName, lspName, ip, mac, podName,
 	var ops []ovsdb.Operation
 	lsp := buildLogicalSwitchPort(lspName, lsName, ip, mac, podName, namespace, portSecurity, securityGroups, vips, enableDHCP, dhcpOptions, vpc)
 	if existingLsp != nil {
+		if owner := existingLsp.ExternalIDs[PortKey]; owner != "" && (namespace != "" || owner != lspName) {
+			return fmt.Errorf("logical switch port %s is already owned by port %s", lspName, owner)
+		}
 		if existingLsp.ExternalIDs[LogicalSwitchKey] == lsName {
 			if err := c.UpdateLogicalSwitchPort(lsp, &lsp.Addresses, &lsp.Dhcpv4Options, &lsp.Dhcpv6Options, &lsp.PortSecurity, &lsp.ExternalIDs); err != nil {
 				klog.Error(err)

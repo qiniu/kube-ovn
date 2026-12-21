@@ -40,6 +40,8 @@ type OvnFipExpansion interface{}
 
 type OvnSnatRuleExpansion interface{}
 
+type PortExpansion interface{}
+
 type ProviderNetworkExpansion interface{}
 
 type QoSPolicyExpansion interface{}

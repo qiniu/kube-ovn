@@ -96,6 +96,7 @@ func:
   ENABLE_NAT_GW: true
   ENABLE_OVN_IPSEC: false
   ENABLE_ANP: false
+  ENABLE_PORT: false
   ENABLE_DNS_NAME_RESOLVER: false
   SET_GENEVE_TX_OFF: false
   # Outer UDP checksum of tunnel packets (ovn-encap-csum). See docs/geneve-gso-checksum.md before disabling.

@@ -480,6 +480,11 @@ func (c *Controller) InitIPAM() error {
 			if podNet.DisableIPAM {
 				continue
 			}
+			if podNet.PortName != "" {
+				// Port CRs restore their own IPAM key and LSP; a port-backed pod
+				// must not recreate a pod-keyed allocation or IP CR.
+				continue
+			}
 			if pod.Annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, podNet.ProviderName)] == "true" {
 				portName := ovs.PodNameToPortName(podName, pod.Namespace, podNet.ProviderName)
 				ip := pod.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, podNet.ProviderName)]
@@ -499,6 +504,27 @@ func (c *Controller) InitIPAM() error {
 				}
 
 				// Append ExternalIds is added in v1.7, used for upgrading from v1.6.3. It should be deleted now since v1.7 is not used anymore.
+			}
+		}
+	}
+	if c.config.EnablePort && c.portsLister != nil {
+		klog.Infof("Init IPAM from port CR")
+		ports, err := c.portsLister.List(labels.Everything())
+		if err != nil {
+			klog.Errorf("failed to list ports: %v", err)
+			return err
+		}
+		for _, p := range ports {
+			if !p.DeletionTimestamp.IsZero() || p.Status.IPAddress == "" {
+				continue
+			}
+			subnet, err := c.subnetsLister.Get(p.Spec.Subnet)
+			if err != nil {
+				klog.Errorf("failed to get subnet %s for port %s: %v", p.Spec.Subnet, p.Name, err)
+				continue
+			}
+			if _, err = c.allocatePort(p, subnet); err != nil {
+				klog.Errorf("failed to init IPAM from port CR %s: %v", p.Name, err)
 			}
 		}
 	}

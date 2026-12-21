@@ -53,6 +53,8 @@ func addKnownTypes(scheme *runtime.Scheme) error {
 		&OvnFipList{},
 		&OvnSnatRule{},
 		&OvnSnatRuleList{},
+		&Port{},
+		&PortList{},
 		&ProviderNetwork{},
 		&ProviderNetworkList{},
 		&QoSPolicy{},

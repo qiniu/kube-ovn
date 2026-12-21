@@ -22,6 +22,7 @@ import (
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
+	"github.com/kubeovn/kube-ovn/pkg/port"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
@@ -48,6 +49,7 @@ func (c *Controller) gc() error {
 		c.gcLogicalRouterPort,
 		c.gcIP,
 		c.gcVip,
+		c.gcPort,
 		c.gcLbSvcPods,
 		c.gcVPCDNS,
 	}
@@ -479,7 +481,7 @@ func (c *Controller) markAndCleanLSP() error {
 			if !isProviderOvn {
 				continue
 			}
-			ipMap.Add(ovs.PodNameToPortName(podName, pod.Namespace, providerName))
+			ipMap.Add(ovs.PodLSPName(podName, pod.Namespace, providerName, pod.Annotations))
 		}
 	}
 	for _, node := range nodes {
@@ -520,6 +522,27 @@ func (c *Controller) markAndCleanLSP() error {
 			vipsMap.Add(portName)
 		}
 	}
+	portMap := strset.New()
+	if c.config.EnablePort && c.portsLister != nil {
+		ports, err := c.portsLister.List(labels.Everything())
+		if err != nil {
+			klog.Errorf("failed to list ports: %v", err)
+			return err
+		}
+		for _, p := range ports {
+			if !p.DeletionTimestamp.IsZero() {
+				continue
+			}
+			subnet, err := c.subnetsLister.Get(p.Spec.Subnet)
+			if err != nil {
+				klog.Warningf("failed to get subnet %s for port %s while building lsp keep-set: %v", p.Spec.Subnet, p.Name, err)
+				continue
+			}
+			if isOvnSubnet(subnet) {
+				portMap.Add(p.Name)
+			}
+		}
+	}
 	lsps, err := c.OVNNbClient.ListNormalLogicalSwitchPorts(c.config.EnableExternalVpc, nil)
 	if err != nil {
 		klog.Errorf("failed to list logical switch port, %v", err)
@@ -533,12 +556,27 @@ func (c *Controller) markAndCleanLSP() error {
 		if ipMap.Has(lsp.Name) {
 			continue
 		}
+		if portMap.Has(lsp.Name) {
+			continue
+		}
 		if vipsMap.Has(lsp.Name) {
 			// skip gc lsp for k8s host network vm pod or switch lb rule
 			continue
 		}
 		if !lastNoPodLSP.Has(lsp.Name) {
 			noPodLSP.Add(lsp.Name)
+			continue
+		}
+		if portName := lsp.ExternalIDs[ovs.PortKey]; portName != "" {
+			if !c.config.EnablePort {
+				// Never reclaim Port-managed data plane state while the Port
+				// controller is disabled; a restart with the feature enabled
+				// will reconcile it again.
+				continue
+			}
+			if err = c.gcOrphanPortLSP(&lsp, portName); err != nil {
+				return err
+			}
 			continue
 		}
 
@@ -572,7 +610,15 @@ func (c *Controller) markAndCleanLSP() error {
 				continue
 			}
 			if key := lsp.ExternalIDs["pod"]; key != "" {
-				c.ipam.ReleaseAddressByPod(key, ipCR.Spec.Subnet)
+				if err = c.portManager.Release(port.ReleaseRequest{
+					Key:          key,
+					PortName:     lsp.Name,
+					Subnet:       ipCR.Spec.Subnet,
+					ReleaseIP:    true,
+					ReleaseByKey: true,
+				}); err != nil {
+					return err
+				}
 			}
 		} else {
 			klog.Infof("gc skip reserved ip %s", ipCR.Name)
@@ -583,6 +629,13 @@ func (c *Controller) markAndCleanLSP() error {
 	ipMap.Each(func(ipName string) bool {
 		if !lspMap.Has(ipName) {
 			klog.Errorf("lsp lost for pod %s, please delete the pod and retry", ipName)
+		}
+		return true
+	})
+	portMap.Each(func(portName string) bool {
+		if !lspMap.Has(portName) {
+			klog.Errorf("lsp lost for port %s, requeueing", portName)
+			c.addOrUpdatePortQueue.Add(portName)
 		}
 		return true
 	})

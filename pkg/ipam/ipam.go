@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -66,6 +67,17 @@ func (ipam *IPAM) GetRandomAddress(podName, nicName string, mac *string, subnetN
 }
 
 func (ipam *IPAM) GetStaticAddress(podName, nicName, ip string, mac *string, subnetName string, checkConflict bool) (string, string, string, error) {
+	return ipam.getStaticAddress(podName, nicName, ip, mac, subnetName, "", false, checkConflict)
+}
+
+// GetStaticAddressFromPool allocates static addresses only when they belong to
+// the named pool. It lets independent resources such as Port use the subnet's
+// default pool without claiming addresses carved into an IPPool.
+func (ipam *IPAM) GetStaticAddressFromPool(podName, nicName, ip string, mac *string, subnetName, poolName string, checkConflict bool) (string, string, string, error) {
+	return ipam.getStaticAddress(podName, nicName, ip, mac, subnetName, poolName, true, checkConflict)
+}
+
+func (ipam *IPAM) getStaticAddress(podName, nicName, ip string, mac *string, subnetName, poolName string, strictPool, checkConflict bool) (string, string, string, error) {
 	ipam.mutex.Lock()
 	defer ipam.mutex.Unlock()
 	var subnet *Subnet
@@ -85,7 +97,11 @@ func (ipam *IPAM) GetStaticAddress(podName, nicName, ip string, mac *string, sub
 			klog.Errorf("failed to parse ip %s", ipStr)
 			return "", "", "", err
 		}
-		ipAddr, macStr, err = subnet.GetStaticAddress(podName, nicName, ip, mac, false, checkConflict)
+		if strictPool {
+			ipAddr, macStr, err = subnet.GetStaticAddressFromPool(podName, nicName, ip, mac, false, checkConflict, poolName)
+		} else {
+			ipAddr, macStr, err = subnet.GetStaticAddress(podName, nicName, ip, mac, false, checkConflict)
+		}
 		if err != nil {
 			klog.Errorf("failed to allocate static ip %s for %s", ipStr, podName)
 			if len(ips) != 0 {
@@ -121,6 +137,31 @@ func (ipam *IPAM) GetStaticAddress(podName, nicName, ip string, mac *string, sub
 		return v4, v6, macStr, err
 	}
 	return "", "", "", ErrNoAvailable
+}
+
+// ListAllocationKeys returns allocation keys currently held in IPAM that start
+// with prefix. Port GC uses the "port:" prefix to find allocations whose Port
+// CR no longer exists.
+func (ipam *IPAM) ListAllocationKeys(prefix string) []string {
+	ipam.mutex.RLock()
+	defer ipam.mutex.RUnlock()
+
+	keys := make(map[string]struct{})
+	for _, subnet := range ipam.Subnets {
+		subnet.Mutex.RLock()
+		for key := range subnet.PodToNicList {
+			if strings.HasPrefix(key, prefix) {
+				keys[key] = struct{}{}
+			}
+		}
+		subnet.Mutex.RUnlock()
+	}
+	result := make([]string, 0, len(keys))
+	for key := range keys {
+		result = append(result, key)
+	}
+	sort.Strings(result)
+	return result
 }
 
 func checkAndAppendIpsForDual(ips []IP, mac, podName, nicName string, subnet *Subnet, checkConflict bool) ([]IP, error) {

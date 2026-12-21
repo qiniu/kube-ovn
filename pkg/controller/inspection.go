@@ -35,7 +35,7 @@ func (c *Controller) inspectPod() error {
 		}
 		for _, podNet := range filterSubnets(pod, podNets) {
 			if podNet.Type != providerTypeIPAM {
-				portName := ovs.PodNameToPortName(podName, pod.Namespace, podNet.ProviderName)
+				portName := ovs.PodLSPName(podName, pod.Namespace, podNet.ProviderName, pod.Annotations)
 				exists, err := c.OVNNbClient.LogicalSwitchPortExists(portName)
 				if err != nil {
 					klog.Errorf("failed to check port %s exists, %v", portName, err)

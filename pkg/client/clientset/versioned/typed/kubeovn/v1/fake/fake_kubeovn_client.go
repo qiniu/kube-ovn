@@ -72,6 +72,10 @@ func (c *FakeKubeovnV1) OvnSnatRules() v1.OvnSnatRuleInterface {
 	return newFakeOvnSnatRules(c)
 }
 
+func (c *FakeKubeovnV1) Ports() v1.PortInterface {
+	return newFakePorts(c)
+}
+
 func (c *FakeKubeovnV1) ProviderNetworks() v1.ProviderNetworkInterface {
 	return newFakeProviderNetworks(c)
 }

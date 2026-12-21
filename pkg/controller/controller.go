@@ -42,10 +42,12 @@ import (
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	kubeovninformer "github.com/kubeovn/kube-ovn/pkg/client/informers/externalversions"
+	kubeovninformerv1 "github.com/kubeovn/kube-ovn/pkg/client/informers/externalversions/kubeovn/v1"
 	kubeovnlister "github.com/kubeovn/kube-ovn/pkg/client/listers/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/informer"
 	ovnipam "github.com/kubeovn/kube-ovn/pkg/ipam"
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
+	"github.com/kubeovn/kube-ovn/pkg/port"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
@@ -63,6 +65,12 @@ const (
 	baselineAdminNetworkPolicyKey = "banp"
 	ippoolKey                     = "ippool"
 	clusterNetworkPolicyKey       = "cnp"
+	// IndexPortBySubnet indexes Port resources by their spec.subnet so subnet
+	// readiness and deletion events can wake only the referrers they affect.
+	IndexPortBySubnet = "byPortSubnet"
+	// IndexPodByPort indexes Pods by the Port CR referenced by each NIC.
+	IndexPodByPort      = "byPodPort"
+	IndexPortByBoundPod = "byPortBoundPod"
 
 	// bgpVipIndexName is the informer indexer key used to look up Services by their
 	// ovn.kubernetes.io/bgp-vip annotation value. Shared between controller.go (indexer
@@ -102,11 +110,49 @@ func indexGwNftableLbServiceByGateway(obj any) ([]string, error) {
 	return []string{svc.Annotations[util.VpcNatGatewayAnnotation]}, nil
 }
 
+func indexPortBySubnet(obj any) ([]string, error) {
+	p, ok := obj.(*kubeovnv1.Port)
+	if !ok || p.Spec.Subnet == "" {
+		return nil, nil
+	}
+	return []string{p.Spec.Subnet}, nil
+}
+
+func indexPodByPort(obj any) ([]string, error) {
+	pod, ok := obj.(*corev1.Pod)
+	if !ok {
+		return nil, nil
+	}
+	names := make(map[string]struct{})
+	for key, value := range pod.Annotations {
+		if value == "" {
+			continue
+		}
+		if strings.HasSuffix(key, ".kubernetes.io/port") || strings.HasSuffix(key, ".kubernetes.io/lsp_name") {
+			names[value] = struct{}{}
+		}
+	}
+	result := make([]string, 0, len(names))
+	for name := range names {
+		result = append(result, name)
+	}
+	return result, nil
+}
+
+func indexPortByBoundPod(obj any) ([]string, error) {
+	p, ok := obj.(*kubeovnv1.Port)
+	if !ok || p.Status.BoundPod == nil || p.Status.BoundPod.UID == "" {
+		return nil, nil
+	}
+	return []string{p.Status.BoundPod.UID}, nil
+}
+
 // Controller is kube-ovn main controller that watch ns/pod/node/svc/ep and operate ovn
 type Controller struct {
 	config *Configuration
 
 	ipam             *ovnipam.IPAM
+	portManager      *port.Manager
 	namedPort        *NamedPort
 	anpPrioNameMap   map[int32]string
 	anpNamePrioMap   map[string]int32
@@ -122,6 +168,7 @@ type Controller struct {
 
 	podsLister          v1.PodLister
 	podsSynced          cache.InformerSynced
+	podIndexer          cache.Indexer
 	addOrUpdatePodQueue workqueue.TypedRateLimitingInterface[string]
 	deletePodQueue      workqueue.TypedRateLimitingInterface[string]
 	// repairTunnelKeyQueue contains only startup repairs that could not finish
@@ -200,6 +247,12 @@ type Controller struct {
 	addIPQueue    workqueue.TypedRateLimitingInterface[string]
 	updateIPQueue workqueue.TypedRateLimitingInterface[string]
 	delIPQueue    workqueue.TypedRateLimitingInterface[*kubeovnv1.IP]
+
+	portsLister          kubeovnlister.PortLister
+	portsSynced          cache.InformerSynced
+	portIndexer          cache.Indexer
+	addOrUpdatePortQueue workqueue.TypedRateLimitingInterface[string]
+	portKeyMutex         keymutex.KeyMutex
 
 	virtualIpsLister          kubeovnlister.VipLister
 	virtualIpsSynced          cache.InformerSynced
@@ -507,6 +560,9 @@ func Run(ctx context.Context, config *Configuration) {
 	}); err != nil {
 		util.LogFatalAndExit(err, "failed to add bgpVip indexer to service informer")
 	}
+	if err = podInformer.Informer().AddIndexers(cache.Indexers{IndexPodByPort: indexPodByPort}); err != nil {
+		util.LogFatalAndExit(err, "failed to add port indexer to pod informer")
+	}
 	endpointSliceInformer := informerFactory.Discovery().V1().EndpointSlices()
 	deploymentInformer := deployInformerFactory.Apps().V1().Deployments()
 	qosPolicyInformer := kubeovnInformerFactory.Kubeovn().V1().QoSPolicies()
@@ -524,6 +580,10 @@ func Run(ctx context.Context, config *Configuration) {
 	dnsNameResolverInformer := kubeovnInformerFactory.Kubeovn().V1().DNSNameResolvers()
 	csrInformer := informerFactory.Certificates().V1().CertificateSigningRequests()
 	netAttachInformer := attachNetInformerFactory.K8sCniCncfIo().V1().NetworkAttachmentDefinitions()
+	var portInformer kubeovninformerv1.PortInformer
+	if config.EnablePort {
+		portInformer = kubeovnInformerFactory.Kubeovn().V1().Ports()
+	}
 
 	numKeyLocks := max(runtime.NumCPU()*2, config.WorkerNum*2)
 	controller := &Controller{
@@ -580,6 +640,9 @@ func Run(ctx context.Context, config *Configuration) {
 		updateIPQueue: newTypedRateLimitingQueue[string]("UpdateIP", nil),
 		delIPQueue:    newTypedRateLimitingQueue[*kubeovnv1.IP]("DeleteIP", nil),
 
+		addOrUpdatePortQueue: newTypedRateLimitingQueue[string]("AddOrUpdatePort", nil),
+		portKeyMutex:         keymutex.NewHashed(numKeyLocks),
+
 		virtualIpsLister:          virtualIPInformer.Lister(),
 		virtualIpsSynced:          virtualIPInformer.Informer().HasSynced,
 		addVirtualIPQueue:         newTypedRateLimitingQueue[string]("AddVirtualIP", nil),
@@ -624,6 +687,7 @@ func Run(ctx context.Context, config *Configuration) {
 
 		podsLister:          podInformer.Lister(),
 		podsSynced:          podInformer.Informer().HasSynced,
+		podIndexer:          podInformer.Informer().GetIndexer(),
 		addOrUpdatePodQueue: newTypedRateLimitingQueue[string]("AddOrUpdatePod", nil),
 		// Repair retries start at 1s instead of the default 5ms, and a global
 		// token bucket caps the aggregate requeue rate: a subnet whose tunnel
@@ -735,6 +799,17 @@ func Run(ctx context.Context, config *Configuration) {
 		kubeovnInformerFactory: kubeovnInformerFactory,
 		anpInformerFactory:     anpInformerFactory,
 	}
+	if config.EnablePort && portInformer != nil {
+		controller.portsLister = portInformer.Lister()
+		controller.portsSynced = portInformer.Informer().HasSynced
+		controller.portIndexer = portInformer.Informer().GetIndexer()
+		if err = portInformer.Informer().AddIndexers(cache.Indexers{
+			IndexPortBySubnet:   indexPortBySubnet,
+			IndexPortByBoundPod: indexPortByBoundPod,
+		}); err != nil {
+			util.LogFatalAndExit(err, "failed to add port subnet indexer")
+		}
+	}
 
 	if controller.OVNNbClient, err = ovs.NewOvnNbClient(
 		config.OvnNbAddr,
@@ -754,6 +829,7 @@ func Run(ctx context.Context, config *Configuration) {
 	); err != nil {
 		util.LogFatalAndExit(err, "failed to create ovn sb client")
 	}
+	controller.portManager = port.NewManager(controller.ipam, controller.OVNNbClient)
 	if config.EnableOvnLB {
 		controller.switchLBRuleLister = switchLBRuleInformer.Lister()
 		controller.switchLBRuleSynced = switchLBRuleInformer.Informer().HasSynced
@@ -858,6 +934,9 @@ func Run(ctx context.Context, config *Configuration) {
 	if controller.config.EnableDNSNameResolver {
 		cacheSyncs = append(cacheSyncs, controller.dnsNameResolversSynced)
 	}
+	if controller.config.EnablePort {
+		cacheSyncs = append(cacheSyncs, controller.portsSynced)
+	}
 
 	if !cache.WaitForCacheSync(ctx.Done(), cacheSyncs...) {
 		util.LogFatalAndExit(nil, "failed to wait for caches to sync")
@@ -961,6 +1040,15 @@ func Run(ctx context.Context, config *Configuration) {
 		DeleteFunc: controller.enqueueDelIP,
 	}); err != nil {
 		util.LogFatalAndExit(err, "failed to add ips event handler")
+	}
+	if controller.config.EnablePort && portInformer != nil {
+		if _, err = portInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+			AddFunc:    controller.enqueueAddPort,
+			UpdateFunc: controller.enqueueUpdatePort,
+			DeleteFunc: controller.enqueueDelPort,
+		}); err != nil {
+			util.LogFatalAndExit(err, "failed to add ports event handler")
+		}
 	}
 
 	if _, err = vlanInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -1330,6 +1418,7 @@ func (c *Controller) shutdown() {
 	c.addIPQueue.ShutDown()
 	c.updateIPQueue.ShutDown()
 	c.delIPQueue.ShutDown()
+	c.addOrUpdatePortQueue.ShutDown()
 
 	c.addVirtualIPQueue.ShutDown()
 	c.updateVirtualIPQueue.ShutDown()
@@ -1568,6 +1657,9 @@ func (c *Controller) startWorkers(ctx context.Context) {
 			if err := c.gcIP(); err != nil {
 				klog.Errorf("gc ip error: %v", err)
 			}
+			if err := c.gcPort(); err != nil {
+				klog.Errorf("gc port error: %v", err)
+			}
 		}, time.Duration(c.config.GCInterval)*time.Second, ctx.Done())
 	}
 
@@ -1612,6 +1704,11 @@ func (c *Controller) startWorkers(ctx context.Context) {
 	go wait.Until(runWorker("add ip", c.addIPQueue, c.handleAddReservedIP), time.Second, ctx.Done())
 	go wait.Until(runWorker("update ip", c.updateIPQueue, c.handleUpdateIP), time.Second, ctx.Done())
 	go wait.Until(runWorker("delete ip", c.delIPQueue, c.handleDelIP), time.Second, ctx.Done())
+	if c.config.EnablePort {
+		for range c.config.WorkerNum {
+			go wait.Until(runWorker("add/update port", c.addOrUpdatePortQueue, c.handleAddOrUpdatePort), time.Second, ctx.Done())
+		}
+	}
 
 	go wait.Until(runWorker("add vip", c.addVirtualIPQueue, c.handleAddVirtualIP), time.Second, ctx.Done())
 	go wait.Until(runWorker("update vip", c.updateVirtualIPQueue, c.handleUpdateVirtualIP), time.Second, ctx.Done())

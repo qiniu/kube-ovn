@@ -2781,6 +2781,178 @@ spec:
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
+  name: ports.kubeovn.io
+spec:
+  group: kubeovn.io
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Subnet
+          type: string
+          jsonPath: .spec.subnet
+        - name: V4IP
+          type: string
+          jsonPath: .status.v4IpAddress
+        - name: V6IP
+          type: string
+          jsonPath: .status.v6IpAddress
+        - name: MAC
+          type: string
+          jsonPath: .status.macAddress
+        - name: LSP
+          type: string
+          jsonPath: .status.logicalSwitchPort
+        - name: Phase
+          type: string
+          jsonPath: .status.phase
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              required:
+                - subnet
+              properties:
+                subnet:
+                  type: string
+                  minLength: 1
+                  description: Subnet name backing this port. This field is immutable.
+                  x-kubernetes-validations:
+                    - rule: "self == oldSelf"
+                      message: "This field is immutable."
+                v4IpAddress:
+                  type: string
+                  format: ipv4
+                  description: Requested IPv4 address. Empty means allocate from the subnet default range. This field is immutable.
+                  x-kubernetes-validations:
+                    - rule: "self == oldSelf"
+                      message: "This field is immutable."
+                v6IpAddress:
+                  type: string
+                  format: ipv6
+                  description: Requested IPv6 address. Empty means allocate from the subnet default range. This field is immutable.
+                  x-kubernetes-validations:
+                    - rule: "self == oldSelf"
+                      message: "This field is immutable."
+                macAddress:
+                  type: string
+                  description: Pinned MAC address. Empty means generate and record in status.macAddress. This field is immutable.
+                  x-kubernetes-validations:
+                    - rule: "self == oldSelf"
+                      message: "This field is immutable."
+                deviceID:
+                  type: string
+                  description: Consumer identity bound to the port, following Neutron's device_id model. The Port CR owns lifecycle; deleting it reclaims the allocation.
+                deviceOwner:
+                  type: string
+                  description: Consumer class bound to the port, following Neutron's device_owner model. It does not drive controller-side GC.
+                portSecurity:
+                  type: boolean
+                  default: false
+                  description: Enable source address and MAC filtering on the logical switch port.
+                securityGroups:
+                  type: array
+                  x-kubernetes-list-type: set
+                  description: Security groups applied to the logical switch port.
+                  items:
+                    type: string
+                allowedAddressPairs:
+                  type: array
+                  x-kubernetes-list-type: set
+                  description: Additional IP addresses allowed by port security.
+                  items:
+                    type: string
+                enableDHCP:
+                  type: boolean
+                  description: Override the subnet DHCP setting for this port. Omit to inherit from the subnet.
+            status:
+              type: object
+              properties:
+                phase:
+                  type: string
+                  enum:
+                    - Pending
+                    - Ready
+                    - Error
+                  description: Current lifecycle phase of the port.
+                v4IpAddress:
+                  type: string
+                  description: Allocated IPv4 address.
+                v6IpAddress:
+                  type: string
+                  description: Allocated IPv6 address.
+                ipAddress:
+                  type: string
+                  description: Comma-separated allocated IP addresses.
+                macAddress:
+                  type: string
+                  description: Allocated or pinned MAC address.
+                logicalSwitchPort:
+                  type: string
+                  description: OVN logical switch port name.
+                boundPod:
+                  type: object
+                  description: Active pod NIC consuming this Port.
+                  required:
+                    - namespace
+                    - name
+                    - uid
+                  properties:
+                    namespace:
+                      type: string
+                    name:
+                      type: string
+                    uid:
+                      type: string
+                    provider:
+                      type: string
+                    nodeName:
+                      type: string
+                conditions:
+                  type: array
+                  description: Conditions represent the latest state of the port.
+                  items:
+                    type: object
+                    properties:
+                      type:
+                        type: string
+                        description: Type of the condition
+                      status:
+                        type: string
+                        description: Status of the condition (True, False, Unknown)
+                      reason:
+                        type: string
+                        description: Reason for the condition's last transition
+                      message:
+                        type: string
+                        description: Human-readable message indicating details about the condition
+                      observedGeneration:
+                        type: integer
+                        format: int64
+                        description: Generation observed by this condition
+                      lastUpdateTime:
+                        type: string
+                        description: Last time this condition was updated
+                      lastTransitionTime:
+                        type: string
+                        description: Last time the condition transitioned from one status to another
+  scope: Cluster
+  names:
+    plural: ports
+    singular: port
+    kind: Port
+    listKind: PortList
+    shortNames:
+      - port
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
   name: vips.kubeovn.io
 spec:
   group: kubeovn.io

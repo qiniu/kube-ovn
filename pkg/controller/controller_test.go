@@ -41,6 +41,7 @@ import (
 	kubeovninformerfactory "github.com/kubeovn/kube-ovn/pkg/client/informers/externalversions"
 	kubeovninformer "github.com/kubeovn/kube-ovn/pkg/client/informers/externalversions/kubeovn/v1"
 	ovnipam "github.com/kubeovn/kube-ovn/pkg/ipam"
+	portmgr "github.com/kubeovn/kube-ovn/pkg/port"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
@@ -49,6 +50,9 @@ type fakeControllerInformers struct {
 	vpcNatGwInformer  kubeovninformer.VpcNatGatewayInformer
 	subnetInformer    kubeovninformer.SubnetInformer
 	ipInformer        kubeovninformer.IPInformer
+	portInformer      kubeovninformer.PortInformer
+	virtualIPInformer kubeovninformer.VipInformer
+	ovnEipInformer    kubeovninformer.OvnEipInformer
 	vlanInformer      kubeovninformer.VlanInformer
 	serviceInformer   coreinformers.ServiceInformer
 	namespaceInformer coreinformers.NamespaceInformer
@@ -65,6 +69,13 @@ type fakeController struct {
 
 func alwaysReady() bool { return true }
 
+// setIPAMForTest replaces IPAM in tests and keeps the port manager bound to
+// the controller's current allocator.
+func (c *Controller) setIPAMForTest(ipam *ovnipam.IPAM) {
+	c.ipam = ipam
+	c.portManager = portmgr.NewManager(ipam, c.OVNNbClient)
+}
+
 // FakeControllerOptions holds optional parameters for creating a fake controller
 type FakeControllerOptions struct {
 	Subnets            []*kubeovnv1.Subnet
@@ -76,6 +87,10 @@ type FakeControllerOptions struct {
 	IptablesDnatRules  []*kubeovnv1.IptablesDnatRule
 	IptablesSnatRules  []*kubeovnv1.IptablesSnatRule
 	IPs                []*kubeovnv1.IP
+	Ports              []*kubeovnv1.Port
+	Vips               []*kubeovnv1.Vip
+	OvnEips            []*kubeovnv1.OvnEip
+	EnablePort         bool
 	Vlans              []*kubeovnv1.Vlan
 	NetworkAttachments []*nadv1.NetworkAttachmentDefinition
 	Pods               []*corev1.Pod
@@ -223,6 +238,30 @@ func newFakeControllerWithOptions(t *testing.T, opts *FakeControllerOptions) (*f
 			return nil, err
 		}
 	}
+	for _, port := range opts.Ports {
+		_, err := kubeovnClient.KubeovnV1().Ports().Create(
+			context.Background(), port, metav1.CreateOptions{},
+		)
+		if err != nil {
+			return nil, err
+		}
+	}
+	for _, vip := range opts.Vips {
+		_, err := kubeovnClient.KubeovnV1().Vips().Create(
+			context.Background(), vip, metav1.CreateOptions{},
+		)
+		if err != nil {
+			return nil, err
+		}
+	}
+	for _, eip := range opts.OvnEips {
+		_, err := kubeovnClient.KubeovnV1().OvnEips().Create(
+			context.Background(), eip, metav1.CreateOptions{},
+		)
+		if err != nil {
+			return nil, err
+		}
+	}
 	for _, vlan := range opts.Vlans {
 		_, err := kubeovnClient.KubeovnV1().Vlans().Create(
 			context.Background(), vlan, metav1.CreateOptions{},
@@ -257,6 +296,18 @@ func newFakeControllerWithOptions(t *testing.T, opts *FakeControllerOptions) (*f
 	subnetInformer := kubeovnInformerFactory.Kubeovn().V1().Subnets()
 	ippoolInformer := kubeovnInformerFactory.Kubeovn().V1().IPPools()
 	ipInformer := kubeovnInformerFactory.Kubeovn().V1().IPs()
+	portInformer := kubeovnInformerFactory.Kubeovn().V1().Ports()
+	virtualIPInformer := kubeovnInformerFactory.Kubeovn().V1().Vips()
+	ovnEipInformer := kubeovnInformerFactory.Kubeovn().V1().OvnEips()
+	if err := portInformer.Informer().AddIndexers(cache.Indexers{
+		IndexPortBySubnet:   indexPortBySubnet,
+		IndexPortByBoundPod: indexPortByBoundPod,
+	}); err != nil {
+		return nil, err
+	}
+	if err := podInformer.Informer().AddIndexers(cache.Indexers{IndexPodByPort: indexPodByPort}); err != nil {
+		return nil, err
+	}
 	vpcNatGwInformer := kubeovnInformerFactory.Kubeovn().V1().VpcNatGateways()
 	qosPolicyInformer := kubeovnInformerFactory.Kubeovn().V1().QoSPolicies()
 	iptablesEipInformer := kubeovnInformerFactory.Kubeovn().V1().IptablesEIPs()
@@ -270,6 +321,9 @@ func newFakeControllerWithOptions(t *testing.T, opts *FakeControllerOptions) (*f
 		vpcNatGwInformer:  vpcNatGwInformer,
 		subnetInformer:    subnetInformer,
 		ipInformer:        ipInformer,
+		portInformer:      portInformer,
+		virtualIPInformer: virtualIPInformer,
+		ovnEipInformer:    ovnEipInformer,
 		vlanInformer:      vlanInformer,
 		serviceInformer:   serviceInformer,
 		namespaceInformer: namespaceInformer,
@@ -288,6 +342,7 @@ func newFakeControllerWithOptions(t *testing.T, opts *FakeControllerOptions) (*f
 		svcIndexer:              serviceInformer.Informer().GetIndexer(),
 		namespacesLister:        namespaceInformer.Lister(),
 		podsLister:              podInformer.Lister(),
+		podIndexer:              podInformer.Informer().GetIndexer(),
 		endpointSlicesLister:    endpointSliceInformer.Lister(),
 		nodesLister:             nodeInformer.Lister(),
 		configMapsLister:        configMapInformer.Lister(),
@@ -298,6 +353,16 @@ func newFakeControllerWithOptions(t *testing.T, opts *FakeControllerOptions) (*f
 		subnetSynced:            alwaysReady,
 		ipsLister:               ipInformer.Lister(),
 		ipSynced:                alwaysReady,
+		virtualIpsLister:        virtualIPInformer.Lister(),
+		virtualIpsSynced:        alwaysReady,
+		ovnEipsLister:           ovnEipInformer.Lister(),
+		ovnEipSynced:            alwaysReady,
+		portsLister:             portInformer.Lister(),
+		portsSynced:             alwaysReady,
+		portIndexer:             portInformer.Informer().GetIndexer(),
+		addOrUpdatePortQueue:    newTypedRateLimitingQueue[string]("AddOrUpdatePort", nil),
+		portKeyMutex:            keymutex.NewHashed(0),
+		syncSgPortsQueue:        newTypedRateLimitingQueue[string]("SyncSecurityGroupPorts", nil),
 		vlansLister:             vlanInformer.Lister(),
 		netAttachLister:         nadInformer.Lister(),
 		netAttachSynced:         alwaysReady,
@@ -322,6 +387,7 @@ func newFakeControllerWithOptions(t *testing.T, opts *FakeControllerOptions) (*f
 		syncVirtualPortsQueue:   newTypedRateLimitingQueue[string]("SyncVirtualPort", nil),
 		updateSubnetStatusQueue: newTypedRateLimitingQueue[string]("UpdateSubnetStatus", nil),
 	}
+	ctrl.portManager = portmgr.NewManager(ctrl.ipam, mockOvnClient)
 
 	ctrl.config = &Configuration{
 		ClusterRouter:        "ovn-cluster",
@@ -331,6 +397,7 @@ func newFakeControllerWithOptions(t *testing.T, opts *FakeControllerOptions) (*f
 		KubeClient:           kubeClient,
 		PodNamespace:         "kube-system",
 		AttachNetClient:      nadClient,
+		EnablePort:           opts.EnablePort,
 	}
 
 	// Start informers and wait for sync
