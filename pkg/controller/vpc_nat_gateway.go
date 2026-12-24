@@ -1879,7 +1879,7 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 		sts.Spec.Template.Spec.Containers = append(sts.Spec.Template.Spec.Containers, *bgpSpeakerContainer)
 	}
 	if bfdIP != "" {
-		bfdContainer := vpcEgressGatewayContainerBFDD(c.config.Image, bfdIP, gw.Spec.BFD.MinTX, gw.Spec.BFD.MinRX, gw.Spec.BFD.Multiplier, false)
+		bfdContainer := vpcEgressGatewayContainerBFDD(c.config.Image, bfdIP, gw.Spec.BFD.MinTX, gw.Spec.BFD.MinRX, gw.Spec.BFD.Multiplier)
 		sts.Spec.Template.Spec.Containers = append(sts.Spec.Template.Spec.Containers, bfdContainer)
 	}
 	if util.IsNatGwConntrackSyncEnabled(gw) {

@@ -554,7 +554,7 @@ func (c *Controller) reconcileVpcEgressGatewayWorkload(gw *kubeovnv1.VpcEgressGa
 
 	if bfdIP != "" {
 		// run BFD in the gateway container	to establish BFD session(s) with the VPC BFD LRP
-		container := vpcEgressGatewayContainerBFDD(image, bfdIP, gw.Spec.BFD.MinTX, gw.Spec.BFD.MinRX, gw.Spec.BFD.Multiplier, true)
+		container := vpcEgressGatewayContainerBFDD(image, bfdIP, gw.Spec.BFD.MinTX, gw.Spec.BFD.MinRX, gw.Spec.BFD.Multiplier)
 		deploy.Spec.Template.Spec.Containers[0] = container
 	}
 
@@ -928,8 +928,8 @@ func vpcEgressGatewayInitContainerEnv(af int, internalGateway, externalGateway s
 	}}, nil
 }
 
-func vpcEgressGatewayContainerBFDD(image, bfdIP string, minTX, minRX, multiplier int32, mountUsrLocalSbin bool) corev1.Container {
-	container := corev1.Container{
+func vpcEgressGatewayContainerBFDD(image, bfdIP string, minTX, minRX, multiplier int32) corev1.Container {
+	return corev1.Container{
 		Name:            "bfdd",
 		Image:           image,
 		ImagePullPolicy: corev1.PullIfNotPresent,
@@ -1003,13 +1003,6 @@ func vpcEgressGatewayContainerBFDD(image, bfdIP string, minTX, minRX, multiplier
 			},
 		},
 	}
-	if mountUsrLocalSbin {
-		container.VolumeMounts = append(container.VolumeMounts, corev1.VolumeMount{
-			Name:      "usr-local-sbin",
-			MountPath: "/usr/local/sbin",
-		})
-	}
-	return container
 }
 
 func (c *Controller) handleDelVpcEgressGateway(key string) error {
