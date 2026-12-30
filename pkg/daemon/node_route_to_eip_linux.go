@@ -746,16 +746,14 @@ func getNatGwNameFromPod(pod *corev1.Pod) string {
 // This is called when a NAT GW pod node changes or phase changes.
 // The EIP handler will decide whether to add or delete routes based on current state.
 func (c *Controller) enqueueEipsForNatGw(natGwName string, includeRoutedVeth bool) {
-	eips, err := c.iptablesEipsLister.List(labels.SelectorFromSet(labels.Set{
-		util.VpcNatGatewayNameLabel: natGwName,
-	}))
+	eips, err := c.iptablesEipsLister.List(labels.Everything())
 	if err != nil {
 		klog.Errorf("failed to list EIPs for NAT GW %s: %v", natGwName, err)
 		return
 	}
 
 	for _, eip := range eips {
-		if !shouldEnqueueIptablesEip(eip) {
+		if eip.Spec.NatGwDp != natGwName || !shouldEnqueueIptablesEip(eip) {
 			continue
 		}
 		var info *eipRouteInfo
