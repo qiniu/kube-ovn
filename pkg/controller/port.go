@@ -523,6 +523,13 @@ func (c *Controller) ensureDirectPodLSPNameAvailable(portName string) error {
 	if c.config == nil || !c.config.EnablePort || portName == "" {
 		return nil
 	}
+	if c.portsLister != nil {
+		if _, err := c.portsLister.Get(portName); err == nil {
+			return fmt.Errorf("logical switch port %s is reserved by port %s", portName, portName)
+		} else if !k8serrors.IsNotFound(err) {
+			return err
+		}
+	}
 	existing, err := c.OVNNbClient.GetLogicalSwitchPort(portName, true)
 	if err != nil {
 		return err
@@ -555,7 +562,7 @@ func (c *Controller) reconcileDeletePort(p *kubeovnv1.Port) error {
 			klog.Infof("port %s is still bound to pod %s/%s, keeping finalizer", p.Name, binding.Namespace, binding.Name)
 			return nil
 		}
-		if err = c.patchPortBoundPod(p.Name, nil); err != nil {
+		if err = c.patchPortBoundPod(p.Name, p.ResourceVersion, nil); err != nil {
 			return err
 		}
 	}

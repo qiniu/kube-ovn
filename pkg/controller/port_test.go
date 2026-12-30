@@ -505,17 +505,12 @@ func TestHandleAddOrUpdatePortRefusesExistingIPCRName(t *testing.T) {
 func TestDirectPodAllocationUsesDirectLSPWithoutPortCR(t *testing.T) {
 	subnet := readyPortTestSubnet("port-subnet", "10.0.0.0/24", "10.0.0.1")
 	portName := ovs.PodNameToPortName("pod", "default", util.OvnProvider)
-	p := &kubeovnv1.Port{
-		ObjectMeta: metav1.ObjectMeta{Name: portName},
-		Spec:       kubeovnv1.PortSpec{Subnet: subnet.Name},
-	}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
 		Name: "pod", Namespace: "default",
 		Annotations: map[string]string{util.LogicalSwitchAnnotation: subnet.Name},
 	}}
 	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
 		Subnets:    []*kubeovnv1.Subnet{subnet},
-		Ports:      []*kubeovnv1.Port{p},
 		Vpcs:       []*kubeovnv1.Vpc{{ObjectMeta: metav1.ObjectMeta{Name: "ovn-cluster"}, Status: kubeovnv1.VpcStatus{TunnelKey: 1234}}},
 		Pods:       []*corev1.Pod{pod},
 		EnablePort: true,
@@ -536,6 +531,18 @@ func TestDirectPodAllocationUsesDirectLSPWithoutPortCR(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "10.0.0.2", updated.Annotations[util.IPAddressAnnotation])
 	require.Len(t, c.ipam.GetPodAddress("default/pod"), 1)
+}
+
+func TestDirectPodBindRejectsPortCRName(t *testing.T) {
+	subnet := readyPortTestSubnet("port-subnet", "10.0.0.0/24", "10.0.0.1")
+	portName := ovs.PodNameToPortName("pod", "default", util.OvnProvider)
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Subnets:    []*kubeovnv1.Subnet{subnet},
+		Ports:      []*kubeovnv1.Port{{ObjectMeta: metav1.ObjectMeta{Name: portName}, Spec: kubeovnv1.PortSpec{Subnet: subnet.Name}}},
+		EnablePort: true,
+	})
+	require.NoError(t, err)
+	require.ErrorContains(t, fc.fakeController.ensureDirectPodLSPNameAvailable(portName), "reserved by port")
 }
 
 func TestDirectPodBindRejectsPortOwnedLSP(t *testing.T) {

@@ -2711,9 +2711,9 @@ func (c *Controller) acquireAddress(pod *v1.Pod, podNet *kubeovnNet) (string, st
 }
 
 func (c *Controller) acquirePortAddress(pod *v1.Pod, podNet *kubeovnNet) (string, string, string, *kubeovnv1.Subnet, error) {
-	port, err := c.claimPortForPod(podNet.PortName, pod, podNet.ProviderName)
+	port, err := c.config.KubeOvnClient.KubeovnV1().Ports().Get(context.Background(), podNet.PortName, metav1.GetOptions{})
 	if err != nil {
-		return "", "", "", podNet.Subnet, err
+		return "", "", "", podNet.Subnet, fmt.Errorf("get port %s: %w", podNet.PortName, err)
 	}
 	subnet, err := c.subnetsLister.Get(port.Spec.Subnet)
 	if err != nil {
@@ -2726,6 +2726,10 @@ func (c *Controller) acquirePortAddress(pod *v1.Pod, podNet *kubeovnNet) (string
 	}
 	if !subnet.Status.IsReady() {
 		return "", "", "", podNet.Subnet, fmt.Errorf("subnet %s for port %s is not ready", subnet.Name, port.Name)
+	}
+	port, err = c.claimPortForPod(port.Name, pod, podNet.ProviderName)
+	if err != nil {
+		return "", "", "", podNet.Subnet, err
 	}
 	podNet.Subnet = subnet
 	return port.Status.V4IPAddress, port.Status.V6IPAddress, port.Status.MACAddress, subnet, nil

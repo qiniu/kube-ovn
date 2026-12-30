@@ -47,12 +47,18 @@ func (c *Controller) portBindingPodActive(binding *kubeovnv1.PortBoundPod) (bool
 	return isPodAlive(pod), nil
 }
 
-func (c *Controller) patchPortBoundPod(portName string, binding *kubeovnv1.PortBoundPod) error {
+func (c *Controller) patchPortBoundPod(portName, resourceVersion string, binding *kubeovnv1.PortBoundPod) error {
 	payload, err := json.Marshal(struct {
+		Metadata struct {
+			ResourceVersion string `json:"resourceVersion"`
+		} `json:"metadata"`
 		Status struct {
 			BoundPod *kubeovnv1.PortBoundPod `json:"boundPod"`
 		} `json:"status"`
 	}{
+		Metadata: struct {
+			ResourceVersion string `json:"resourceVersion"`
+		}{ResourceVersion: resourceVersion},
 		Status: struct {
 			BoundPod *kubeovnv1.PortBoundPod `json:"boundPod"`
 		}{BoundPod: binding},
@@ -62,7 +68,7 @@ func (c *Controller) patchPortBoundPod(portName string, binding *kubeovnv1.PortB
 	}
 	if _, err = c.config.KubeOvnClient.KubeovnV1().Ports().Patch(
 		context.Background(), portName, types.MergePatchType, payload, metav1.PatchOptions{}, "status",
-	); err != nil && !k8serrors.IsNotFound(err) {
+	); err != nil {
 		return fmt.Errorf("patch binding for port %s: %w", portName, err)
 	}
 	return nil
@@ -109,7 +115,7 @@ func (c *Controller) claimPortForPod(portName string, pod *corev1.Pod, provider 
 			if binding.NodeName == desired.NodeName {
 				return port, nil
 			}
-			if err = c.patchPortBoundPod(portName, desired); err != nil {
+			if err = c.patchPortBoundPod(portName, port.ResourceVersion, desired); err != nil {
 				return nil, err
 			}
 			port.Status.BoundPod = desired
@@ -125,13 +131,9 @@ func (c *Controller) claimPortForPod(portName string, pod *corev1.Pod, provider 
 		if active {
 			return nil, fmt.Errorf("port %s is already bound to pod %s/%s", portName, binding.Namespace, binding.Name)
 		}
-		if err = c.patchPortBoundPod(portName, nil); err != nil {
-			return nil, err
-		}
-		port.Status.BoundPod = nil
 	}
 
-	if err = c.patchPortBoundPod(portName, desired); err != nil {
+	if err = c.patchPortBoundPod(portName, port.ResourceVersion, desired); err != nil {
 		return nil, err
 	}
 	port.Status.BoundPod = desired
@@ -162,7 +164,7 @@ func (c *Controller) unbindPortForPod(portName string, pod *corev1.Pod) error {
 		}
 	}
 	if port.Status.BoundPod != nil {
-		if err = c.patchPortBoundPod(portName, nil); err != nil {
+		if err = c.patchPortBoundPod(portName, port.ResourceVersion, nil); err != nil {
 			return err
 		}
 	}
@@ -200,7 +202,7 @@ func (c *Controller) clearStalePortBinding(port *kubeovnv1.Port) error {
 			return fmt.Errorf("remove stale port %s from port groups: %w", current.Name, err)
 		}
 	}
-	return c.patchPortBoundPod(port.Name, nil)
+	return c.patchPortBoundPod(port.Name, current.ResourceVersion, nil)
 }
 
 func (c *Controller) updatePortBoundPodNode(portName string, pod *corev1.Pod, provider, nodeName string) error {
@@ -224,7 +226,7 @@ func (c *Controller) updatePortBoundPodNode(portName string, pod *corev1.Pod, pr
 	}
 	updated := *binding
 	updated.NodeName = nodeName
-	return c.patchPortBoundPod(portName, &updated)
+	return c.patchPortBoundPod(portName, port.ResourceVersion, &updated)
 }
 
 func (c *Controller) unbindPodPorts(pod *corev1.Pod, podNets []*kubeovnNet) error {
