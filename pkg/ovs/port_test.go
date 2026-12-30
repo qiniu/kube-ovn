@@ -45,10 +45,13 @@ func TestPodLSPNameRedirectsToSelectedPort(t *testing.T) {
 	annotations := map[string]string{
 		util.PortAnnotation: "selected-port",
 	}
-	require.Equal(t, "selected-port", PodLSPName("pod", "default", util.OvnProvider, annotations))
-	require.True(t, PodUsesPort(annotations, util.OvnProvider))
+	require.Equal(t, "pod.default", PodLSPName("pod", "default", util.OvnProvider, annotations))
+	require.False(t, PodUsesPort(annotations, util.OvnProvider))
 	require.True(t, PodHasPortReference(annotations))
 
 	annotations[fmt.Sprintf(util.LSPNameAnnotationTemplate, util.OvnProvider)] = "resolved-port"
 	require.Equal(t, "resolved-port", PodLSPName("pod", "default", util.OvnProvider, annotations))
+	require.True(t, PodUsesPort(annotations, util.OvnProvider))
+	annotations[fmt.Sprintf(util.LSPNameAnnotationTemplate, "mac1.default")] = ""
+	require.True(t, PodUsesPort(annotations, "mac1.default"))
 }

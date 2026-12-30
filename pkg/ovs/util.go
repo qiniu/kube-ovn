@@ -34,20 +34,15 @@ func PodLSPName(pod, namespace, provider string, annotations map[string]string) 
 		if lspName := annotations[fmt.Sprintf(util.LSPNameAnnotationTemplate, provider)]; lspName != "" {
 			return lspName
 		}
-		if portName := annotations[fmt.Sprintf(util.PortAnnotationTemplate, provider)]; portName != "" {
-			return portName
-		}
 	}
 	return PodNameToPortName(pod, namespace, provider)
 }
 
 // PodUsesPort reports whether the pod NIC is redirected to a Port CR.
 func PodUsesPort(annotations map[string]string, provider string) bool {
-	if annotations == nil {
-		return false
-	}
-	return annotations[fmt.Sprintf(util.PortAnnotationTemplate, provider)] != "" ||
-		annotations[fmt.Sprintf(util.LSPNameAnnotationTemplate, provider)] != ""
+	// Non-OVN bindings have a committed marker but no LSP name.
+	_, bound := annotations[fmt.Sprintf(util.LSPNameAnnotationTemplate, provider)]
+	return bound
 }
 
 // PodHasPortReference reports whether any pod NIC is redirected to a Port CR.

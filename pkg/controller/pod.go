@@ -455,7 +455,7 @@ func (c *Controller) getPodKubeovnNets(pod *v1.Pod) ([]*kubeovnNet, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !ovs.PodHasPortReference(pod.Annotations) {
+	if !c.config.EnablePort || !ovs.PodHasPortReference(pod.Annotations) {
 		return podNets, nil
 	}
 	for _, podNet := range podNets {
@@ -511,7 +511,7 @@ func (c *Controller) getPodKubeovnNetsBase(pod *v1.Pod) ([]*kubeovnNet, error) {
 	// A default-network Port selection must not depend on a default subnet or
 	// free addresses being available. After allocation, load the subnet that
 	// was recorded on the pod so routing, policy and inspection see it.
-	defaultPortSelected := pod.Annotations[util.PortAnnotation] != "" && pod.Annotations[util.DefaultNetworkAnnotation] == ""
+	defaultPortSelected := c.config.EnablePort && pod.Annotations[util.PortAnnotation] != "" && pod.Annotations[util.DefaultNetworkAnnotation] == ""
 	var defaultSubnet *kubeovnv1.Subnet
 	if defaultPortSelected {
 		if pod.Annotations[util.AllocatedAnnotation] == "true" {
@@ -894,6 +894,9 @@ func (c *Controller) reconcileAllocateDirectPodNet(pod *v1.Pod, podNet *kubeovnN
 	namespace := pod.Namespace
 	name := pod.Name
 	podName := c.getNameByPod(pod)
+	if ovs.PodUsesPort(pod.Annotations, podNet.ProviderName) {
+		patch[fmt.Sprintf(util.LSPNameAnnotationTemplate, podNet.ProviderName)] = nil
+	}
 	directPortName := ovs.PodNameToPortName(podName, namespace, podNet.ProviderName)
 	if podNet.Type != providerTypeIPAM {
 		if err := c.ensureDirectPodLSPNameAvailable(directPortName); err != nil {
@@ -1091,7 +1094,8 @@ func (c *Controller) reconcileAllocatePortPodNet(pod *v1.Pod, podNet *kubeovnNet
 	} else {
 		patch[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, podNet.ProviderName)] = nil
 		patch[fmt.Sprintf(util.PodNicAnnotationTemplate, podNet.ProviderName)] = nil
-		patch[fmt.Sprintf(util.LSPNameAnnotationTemplate, podNet.ProviderName)] = nil
+		// An empty committed marker distinguishes an IPAM-only Port from a direct NIC at CNI ADD.
+		patch[fmt.Sprintf(util.LSPNameAnnotationTemplate, podNet.ProviderName)] = ""
 		patch[fmt.Sprintf(util.TunnelKeyAnnotationTemplate, podNet.ProviderName)] = nil
 	}
 	patch[fmt.Sprintf(util.AllocatedAnnotationTemplate, podNet.ProviderName)] = "true"
@@ -1629,7 +1633,7 @@ func (c *Controller) handleDeletePod(key string) (err error) {
 			}
 		}
 	}
-	if len(redirectedPodNets) > 0 || ovs.PodHasPortReference(pod.Annotations) {
+	if c.config.EnablePort && (len(redirectedPodNets) > 0 || ovs.PodHasPortReference(pod.Annotations)) {
 		if err = c.unbindPodPorts(pod, redirectedPodNets); err != nil {
 			klog.Errorf("failed to unbind ports for deleting pod %s: %v", podKey, err)
 			return err
@@ -2423,7 +2427,7 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 			isDefault := util.IsDefaultNet(pod.Annotations[util.DefaultNetworkAnnotation], attach)
 
 			providerName = fmt.Sprintf("%s.%s.%s", attach.Name, attach.Namespace, util.OvnProvider)
-			portName := pod.Annotations[fmt.Sprintf(util.PortAnnotationTemplate, providerName)]
+			portSelected := c.config != nil && c.config.EnablePort && pod.Annotations[fmt.Sprintf(util.PortAnnotationTemplate, providerName)] != ""
 			if pod.Annotations[kubevirtv1.MigrationJobNameAnnotation] != "" {
 				allowLiveMigration = true
 			}
@@ -2438,7 +2442,7 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 				}
 			}
 			var subnet *kubeovnv1.Subnet
-			if subnetName == "" && portName == "" {
+			if subnetName == "" && !portSelected {
 				// attachment network not specify subnet, use pod default subnet or namespace subnet
 				subnet, err = c.getPodDefaultSubnet(pod)
 				if err != nil {
@@ -2496,7 +2500,7 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 					break
 				}
 			}
-			if !matched && pod.Annotations[fmt.Sprintf(util.PortAnnotationTemplate, providerName)] != "" {
+			if c.config != nil && c.config.EnablePort && !matched && pod.Annotations[fmt.Sprintf(util.PortAnnotationTemplate, providerName)] != "" {
 				result = append(result, &kubeovnNet{
 					Type:         providerTypeIPAM,
 					ProviderName: providerName,

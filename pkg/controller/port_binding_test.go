@@ -565,6 +565,7 @@ func TestPodPortAnnotationsAreResolvedPerNIC(t *testing.T) {
 		Subnets:            []*kubeovnv1.Subnet{defaultSubnet, attachmentSubnet},
 		NetworkAttachments: []*nadv1.NetworkAttachmentDefinition{nad},
 		Pods:               []*corev1.Pod{pod},
+		EnablePort:         true,
 	})
 	require.NoError(t, err)
 
@@ -576,6 +577,15 @@ func TestPodPortAnnotationsAreResolvedPerNIC(t *testing.T) {
 	}
 	require.Equal(t, "default-port", portsByProvider[util.OvnProvider])
 	require.Equal(t, "attachment-port", portsByProvider["net1.default.ovn"])
+
+	fc.fakeController.config.EnablePort = false
+	nets, err = fc.fakeController.getPodKubeovnNets(pod)
+	require.NoError(t, err)
+	require.Len(t, nets, 2)
+	for _, n := range nets {
+		require.Empty(t, n.PortName)
+		require.NotNil(t, n.Subnet)
+	}
 }
 
 func TestAllocatedNonOVNPortBackedPodKeepsPortIdentity(t *testing.T) {
