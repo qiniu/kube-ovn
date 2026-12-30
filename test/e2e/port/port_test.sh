@@ -16,6 +16,11 @@ SUBNET=${SUBNET:-port-e2e-subnet}
 POOL=${POOL:-port-e2e-pool}
 SUBNET_CIDR=${SUBNET_CIDR:-10.80.0.0/24}
 SUBNET_GW=${SUBNET_GW:-10.80.0.1}
+NET1_SUBNET=${NET1_SUBNET:-port-e2e-net1-subnet}
+NET1_SUBNET_CIDR=${NET1_SUBNET_CIDR:-10.82.0.0/24}
+NET1_SUBNET_GW=${NET1_SUBNET_GW:-10.82.0.1}
+NET1_PORT=${NET1_PORT:-port-e2e-net1-port}
+NET1_POD=${NET1_POD:-port-e2e-net1-pod}
 INVALID_PORT=${INVALID_PORT:-port-e2e-invalid}
 DYNAMIC_PORT=${DYNAMIC_PORT:-port-e2e-dynamic}
 STATIC_PORT=${STATIC_PORT:-port-e2e-static}
@@ -39,11 +44,11 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 step() { echo "== $*"; }
 
 cleanup() {
-  kubectl delete pod "$POD" "$CONFLICT_POD" "$PORT_POD" "$PORT_POD_2" "$PORT_POD_CONFLICT" -n "$NS" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  kubectl delete pod "$POD" "$CONFLICT_POD" "$PORT_POD" "$PORT_POD_2" "$PORT_POD_CONFLICT" "$NET1_POD" -n "$NS" --ignore-not-found --wait=false >/dev/null 2>&1 || true
   kubectl delete port "$INVALID_PORT" "$DYNAMIC_PORT" "$STATIC_PORT" "$REUSE_PORT" "$POOL_PORT" "$GATEWAY_PORT" "$CONFLICT_PORT" "$CONFLICT_POD_PORT" "$PORT_POD_PORT" --ignore-not-found --timeout=60s >/dev/null 2>&1 || true
   kubectl delete ippool "$POOL" --ignore-not-found --timeout=60s >/dev/null 2>&1 || true
   kubectl delete ns "$NS" --ignore-not-found --timeout=60s >/dev/null 2>&1 || true
-  kubectl delete subnet "$SUBNET" --ignore-not-found --timeout=60s >/dev/null 2>&1 || true
+  kubectl delete subnet "$SUBNET" "$NET1_SUBNET" --ignore-not-found --timeout=60s >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -289,6 +294,67 @@ case "$static_lsp_addresses" in *"$STATIC_MAC"*"$STATIC_IP"*) ;;
   *) fail "static LSP $STATIC_PORT has unexpected addresses: $static_lsp_addresses" ;;
 esac
 waitFor "subnet usage to count both ports" subnetUsingIPs 2
+
+step "net1 selects a Port CR independently from eth0"
+if kubectl get crd network-attachment-definitions.k8s.cni.cncf.io >/dev/null 2>&1; then
+  kubectl apply -f - >/dev/null <<EOF
+apiVersion: kubeovn.io/v1
+kind: Subnet
+metadata:
+  name: $NET1_SUBNET
+spec:
+  protocol: IPv4
+  cidrBlock: $NET1_SUBNET_CIDR
+  gateway: $NET1_SUBNET_GW
+  provider: net1.$NS.ovn
+  excludeIps:
+  - $NET1_SUBNET_GW
+EOF
+  kubectl apply -f - >/dev/null <<EOF
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+metadata:
+  name: net1
+  namespace: $NS
+spec:
+  config: '{"cniVersion":"0.3.1","name":"net1","type":"kube-ovn","server_socket":"/run/openvswitch/kube-ovn-daemon.sock","provider":"net1.$NS.ovn"}'
+EOF
+  waitFor "net1 subnet $NET1_SUBNET to become ready" subnetReady "$NET1_SUBNET"
+  kubectl apply -f - >/dev/null <<EOF
+apiVersion: kubeovn.io/v1
+kind: Port
+metadata:
+  name: $NET1_PORT
+spec:
+  subnet: $NET1_SUBNET
+EOF
+  waitFor "net1 Port $NET1_PORT to become ready" portReady "$NET1_PORT"
+  net1_port_ip=$(kubectl get port "$NET1_PORT" -o jsonpath='{.status.v4IpAddress}')
+  kubectl apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: $NET1_POD
+  namespace: $NS
+  annotations:
+    k8s.v1.cni.cncf.io/networks: '[{"name":"net1"}]'
+    net1.$NS.ovn.kubernetes.io/port: $NET1_PORT
+spec:
+  containers:
+  - name: pause
+    image: $TEST_IMAGE
+    command: ["sleep", "3600"]
+  terminationGracePeriodSeconds: 0
+EOF
+  waitFor "net1 Pod to become running" podRunning "$NET1_POD"
+  net1_pod_ip=$(kubectl get pod "$NET1_POD" -n "$NS" -o json | jq -r --arg key "net1.$NS.ovn.kubernetes.io/ip_address" '.metadata.annotations[$key]')
+  net1_pod_lsp=$(kubectl get pod "$NET1_POD" -n "$NS" -o json | jq -r --arg key "net1.$NS.ovn.kubernetes.io/lsp_name" '.metadata.annotations[$key]')
+  [ "$net1_pod_ip" = "$net1_port_ip" ] || fail "net1 Pod did not receive its Port address"
+  [ "$net1_pod_lsp" = "$NET1_PORT" ] || fail "net1 Pod did not record the redirected LSP name"
+  waitFor "net1 Port binding" portBoundTo "$NET1_PORT" "$NET1_POD"
+else
+  echo "SKIP: NetworkAttachmentDefinition CRD is not installed"
+fi
 
 step "a pod NIC redirects to a Port CR and reuses the same Port after pod recreation"
 kubectl apply -f - >/dev/null <<EOF
