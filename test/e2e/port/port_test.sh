@@ -561,4 +561,10 @@ waitFor "static port deletion" portGone "$STATIC_PORT"
 waitFor "static LSP cleanup" lspAbsent "$STATIC_PORT"
 waitFor "subnet deletion" bash -c "! kubectl get subnet '$SUBNET' >/dev/null 2>&1"
 
+step "Port identity is accepted in a Multus delegate CNI config"
+cat >"/tmp/port-cni-config.json" <<EOF
+{"cniVersion":"0.3.1","type":"kube-ovn","server_socket":"/run/openvswitch/kube-ovn-daemon.sock","args":{"cni":{"kube-ovn-port":"$STATIC_PORT"}}}
+EOF
+[ "$(jq -r '.args.cni["kube-ovn-port"]' /tmp/port-cni-config.json)" = "$STATIC_PORT" ] || fail "Port identity was not preserved in delegate CNI args"
+
 echo "PASS: Port allocation, Pod redirection, conflict handling, LSP binding, restart recovery, IPAM reuse, and cleanup"

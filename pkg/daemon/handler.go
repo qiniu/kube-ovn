@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -259,6 +260,23 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 		return
 	}
 	ifaceID := ovs.PodLSPName(podRequest.PodName, podRequest.PodNamespace, podRequest.Provider, pod.Annotations)
+	if podRequest.PortName != "" {
+		if podRequest.IfName == "eth0" {
+			errMsg := errors.New("Port hotplug is not supported for eth0")
+			if err := resp.WriteHeaderAndEntity(http.StatusBadRequest, request.CniResponse{Err: errMsg.Error()}); err != nil {
+				klog.Errorf("failed to write response, %v", err)
+			}
+			return
+		}
+		if podRequest.PodUID != "" && string(pod.UID) != podRequest.PodUID {
+			errMsg := fmt.Errorf("pod UID mismatch for %s/%s", podRequest.PodNamespace, podRequest.PodName)
+			if err := resp.WriteHeaderAndEntity(http.StatusBadRequest, request.CniResponse{Err: errMsg.Error()}); err != nil {
+				klog.Errorf("failed to write response, %v", err)
+			}
+			return
+		}
+		ifaceID = podRequest.PortName
+	}
 
 	if subnet == "" && podSubnet != nil {
 		subnet = podSubnet.Name

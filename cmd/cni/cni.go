@@ -46,6 +46,9 @@ func cmdAdd(args *skel.CmdArgs) error {
 	if err != nil {
 		return err
 	}
+	if netConf.PortName == "" && netConf.Args["cni"] != nil {
+		netConf.PortName = netConf.Args["cni"]["kube-ovn-port"]
+	}
 	if netConf.Provider == "" && netConf.Type == util.CniTypeName && args.IfName == "eth0" {
 		netConf.Provider = util.OvnProvider
 	}
@@ -59,6 +62,8 @@ func cmdAdd(args *skel.CmdArgs) error {
 		CniType:                    netConf.Type,
 		PodName:                    podName,
 		PodNamespace:               podNamespace,
+		PodUID:                     parseOptionalValue(args.Args, "K8S_POD_UID"),
+		PortName:                   netConf.PortName,
 		ContainerID:                args.ContainerID,
 		NetNs:                      args.Netns,
 		IfName:                     args.IfName,
@@ -189,6 +194,8 @@ func cmdDel(args *skel.CmdArgs) error {
 		CniType:                    netConf.Type,
 		PodName:                    podName,
 		PodNamespace:               podNamespace,
+		PodUID:                     parseOptionalValue(args.Args, "K8S_POD_UID"),
+		PortName:                   netConf.PortName,
 		ContainerID:                args.ContainerID,
 		NetNs:                      args.Netns,
 		IfName:                     args.IfName,
@@ -225,6 +232,15 @@ func loadNetConf(bytes []byte) (*netconf.NetConf, string, error) {
 
 	n.PostLoad()
 	return n, n.CNIVersion, nil
+}
+
+func parseOptionalValue(argString, key string) string {
+	for arg := range strings.SplitSeq(argString, ";") {
+		if value, found := strings.CutPrefix(arg, key+"="); found {
+			return value
+		}
+	}
+	return ""
 }
 
 func parseValueFromArgs(key, argString string) (string, error) {
