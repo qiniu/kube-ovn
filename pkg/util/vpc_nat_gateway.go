@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"math"
+	"net"
 	"strconv"
 	"strings"
 	"time"
@@ -276,6 +277,9 @@ func ParseMultusNetworks(raw string) ([]map[string]any, error) {
 	if trimmed == "" {
 		return nil, nil
 	}
+	if trimmed == "null" {
+		return nil, errors.New("multus network entry must not be null")
+	}
 	if strings.HasPrefix(trimmed, "[") {
 		var items []map[string]any
 		if err := json.Unmarshal([]byte(trimmed), &items); err != nil {
@@ -415,9 +419,13 @@ func GenNatGwPodAnnotations(routedVeth bool, userAnnotations map[string]string, 
 	result[VpcNatGatewayAnnotation] = gw.Name
 	result[fmt.Sprintf(LogicalSwitchAnnotationTemplate, p)] = gw.Spec.Subnet
 	if GetNatGwReplicas(gw) > 1 {
-		// In multi-replica mode, omit fixed single-IP annotation so each Pod gets an
-		// independent eth0 LAN IP, MAC, and OVN port from subnet IPAM.
+		// Keep the replica candidates in the pool; IPAM assigns one address per Pod.
 		delete(result, fmt.Sprintf(IPAddressAnnotationTemplate, p))
+		if ip := net.ParseIP(gw.Spec.LanIP).To4(); ip != nil {
+			second := append(net.IP(nil), ip...)
+			second[3]++
+			result[fmt.Sprintf(IPPoolAnnotationTemplate, p)] = strings.Join([]string{ip.String(), second.String()}, ",")
+		}
 	} else {
 		result[fmt.Sprintf(IPAddressAnnotationTemplate, p)] = gw.Spec.LanIP
 	}
