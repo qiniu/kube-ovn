@@ -124,6 +124,7 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 	var routes []request.Route
 	var isDefaultRoute, noIPAM bool
 	var pod *v1.Pod
+	var delegatePort *kubeovnv1.Port
 	var err error
 	for range 20 {
 		if pod, err = csh.Controller.podsLister.Pods(podRequest.PodNamespace).Get(podRequest.PodName); err != nil {
@@ -133,6 +134,40 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 				klog.Errorf("failed to write response, %v", err)
 			}
 			return
+		}
+		if podRequest.PortName != "" {
+			if err = csh.claimPortForDelegate(pod, podRequest); err != nil {
+				if err := resp.WriteHeaderAndEntity(http.StatusBadRequest, request.CniResponse{Err: err.Error()}); err != nil {
+					klog.Errorf("failed to write response, %v", err)
+				}
+				return
+			}
+			delegatePort, err = csh.KubeOvnClient.KubeovnV1().Ports().Get(context.Background(), podRequest.PortName, metav1.GetOptions{})
+			if err != nil {
+				if err := resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: err.Error()}); err != nil {
+					klog.Errorf("failed to write response, %v", err)
+				}
+				return
+			}
+			subnetObj, subnetErr := csh.Controller.subnetsLister.Get(delegatePort.Spec.Subnet)
+			if subnetErr != nil {
+				if err := resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: subnetErr.Error()}); err != nil {
+					klog.Errorf("failed to write response, %v", err)
+				}
+				return
+			}
+			ip = delegatePort.Status.IPAddress
+			cidr = subnetObj.Spec.CIDRBlock
+			gw = subnetObj.Spec.Gateway
+			subnet = subnetObj.Name
+			ipAddr, noIPAM, err = util.GetIPAddrWithMaskForCNI(ip, cidr)
+			if err != nil {
+				if writeErr := resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: err.Error()}); writeErr != nil {
+					klog.Errorf("failed to write response, %v", writeErr)
+				}
+				return
+			}
+			break
 		}
 		if pod.Annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, podRequest.Provider)] != "true" {
 			klog.Infof("wait address for pod %s/%s provider %s", podRequest.PodNamespace, podRequest.PodName, podRequest.Provider)
@@ -240,7 +275,7 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 		break
 	}
 
-	if pod.Annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, podRequest.Provider)] != "true" {
+	if podRequest.PortName == "" && pod.Annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, podRequest.Provider)] != "true" {
 		err := fmt.Errorf("no address allocated to pod %s/%s provider %s, please see kube-ovn-controller logs to find errors", pod.Namespace, pod.Name, podRequest.Provider)
 		klog.Error(err)
 		if err := resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: err.Error()}); err != nil {
@@ -376,6 +411,9 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 		}
 
 		macAddr = pod.Annotations[fmt.Sprintf(util.MacAddressAnnotationTemplate, podRequest.Provider)]
+		if delegatePort != nil {
+			macAddr = delegatePort.Status.MACAddress
+		}
 		klog.Infof("create container interface %s mac %s, ip %s, cidr %s, gw %s, custom routes %v", ifName, macAddr, ipAddr, cidr, gw, routes)
 		podNicName = ifName
 
@@ -530,6 +568,12 @@ func (csh cniServerHandler) handleDel(req *restful.Request, resp *restful.Respon
 	}
 
 	klog.Infof("del port request: %v", podRequest)
+	if podRequest.PortName != "" && podRequest.IfName == "eth0" {
+		if err := resp.WriteHeaderAndEntity(http.StatusBadRequest, request.CniResponse{Err: "Port hotplug is not supported for eth0"}); err != nil {
+			klog.Errorf("failed to write response, %v", err)
+		}
+		return
+	}
 	if err := csh.validatePodRequest(&podRequest); err != nil {
 		klog.Error(err)
 		if err := resp.WriteHeaderAndEntity(http.StatusBadRequest, request.CniResponse{Err: err.Error()}); err != nil {
@@ -594,6 +638,15 @@ func (csh cniServerHandler) handleDel(req *restful.Request, resp *restful.Respon
 	// For Support kubevirt hotplug dpdk nic, forbidden set the volume name
 	if podRequest.VhostUserSocketConsumption == util.ConsumptionKubevirt {
 		podRequest.VhostUserSocketVolumeName = util.VhostUserSocketVolumeName
+	}
+
+	if podRequest.PortName != "" && pod != nil {
+		if err = csh.unbindPortForDelegate(pod, podRequest); err != nil {
+			if err = resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: err.Error()}); err != nil {
+				klog.Errorf("failed to write response, %v", err)
+			}
+			return
+		}
 	}
 
 	// Proceed to delete the NIC regardless of whether the Pod was found or not.
