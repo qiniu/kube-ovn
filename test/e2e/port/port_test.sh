@@ -45,7 +45,7 @@ step() { echo "== $*"; }
 
 cleanup() {
   kubectl delete pod "$POD" "$CONFLICT_POD" "$PORT_POD" "$PORT_POD_2" "$PORT_POD_CONFLICT" "$NET1_POD" -n "$NS" --ignore-not-found --wait=false >/dev/null 2>&1 || true
-  kubectl delete port "$INVALID_PORT" "$DYNAMIC_PORT" "$STATIC_PORT" "$REUSE_PORT" "$POOL_PORT" "$GATEWAY_PORT" "$CONFLICT_PORT" "$CONFLICT_POD_PORT" "$PORT_POD_PORT" --ignore-not-found --timeout=60s >/dev/null 2>&1 || true
+  kubectl delete port "$INVALID_PORT" "$DYNAMIC_PORT" "$STATIC_PORT" "$REUSE_PORT" "$POOL_PORT" "$GATEWAY_PORT" "$CONFLICT_PORT" "$CONFLICT_POD_PORT" "$PORT_POD_PORT" "$NET1_PORT" --ignore-not-found --timeout=60s >/dev/null 2>&1 || true
   kubectl delete ippool "$POOL" --ignore-not-found --timeout=60s >/dev/null 2>&1 || true
   kubectl delete ns "$NS" --ignore-not-found --timeout=60s >/dev/null 2>&1 || true
   kubectl delete subnet "$SUBNET" "$NET1_SUBNET" --ignore-not-found --timeout=60s >/dev/null 2>&1 || true
