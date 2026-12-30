@@ -97,6 +97,10 @@ func (c *Controller) enqueueDelPort(obj any) {
 	if c.updateSubnetStatusQueue != nil && p.Spec.Subnet != "" {
 		c.updateSubnetStatusQueue.Add(p.Spec.Subnet)
 	}
+	if p.Status.BoundPod != nil && c.addOrUpdatePodQueue != nil {
+		key := fmt.Sprintf("%s/%s", p.Status.BoundPod.Namespace, p.Status.BoundPod.Name)
+		c.addOrUpdatePodQueue.Add(key)
+	}
 	if c.addOrUpdateSubnetQueue != nil && p.Spec.Subnet != "" {
 		// A terminating Subnet may be waiting for this Port to disappear before
 		// its finalizer can be released.

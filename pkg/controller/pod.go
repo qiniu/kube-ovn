@@ -461,15 +461,17 @@ func (c *Controller) getPodKubeovnNets(pod *v1.Pod) ([]*kubeovnNet, error) {
 	for _, podNet := range podNets {
 		portName := pod.Annotations[fmt.Sprintf(util.PortAnnotationTemplate, podNet.ProviderName)]
 		if pod.Annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, podNet.ProviderName)] == "true" {
-			// Once allocated, the resolved LSP name is authoritative and keeps a
-			// later annotation edit from moving a live pod to another Port.
-			if lspName := pod.Annotations[fmt.Sprintf(util.LSPNameAnnotationTemplate, podNet.ProviderName)]; lspName != "" {
-				portName = lspName
-			} else if portName != "" && !c.portBoundToPod(portName, pod, podNet.ProviderName) {
-				// Non-OVN ports do not have an LSP annotation. Confirm the
-				// selection through the binding so a direct pod that merely
-				// gained a port annotation is not converted in place.
-				portName = ""
+			// A removed request annotation means the NIC is leaving the Port. Keep
+			// the resolved LSP only while the request still names a Port.
+			if portName != "" {
+				if lspName := pod.Annotations[fmt.Sprintf(util.LSPNameAnnotationTemplate, podNet.ProviderName)]; lspName != "" {
+					portName = lspName
+				} else if !c.portBoundToPod(portName, pod, podNet.ProviderName) {
+					// Non-OVN ports do not have an LSP annotation. Confirm the
+					// selection through the binding so a direct pod that merely
+					// gained a port annotation is not converted in place.
+					portName = ""
+				}
 			}
 		}
 		if portName == "" {
@@ -1876,7 +1878,7 @@ func (c *Controller) syncKubeOvnNet(pod *v1.Pod, podNets []*kubeovnNet) (*v1.Pod
 		}
 	}
 	portsNeedToUnbind := []string{}
-	if c.config.EnablePort && c.portIndexer != nil && pod.UID != "" && ovs.PodHasPortReference(pod.Annotations) {
+	if c.config.EnablePort && c.portIndexer != nil && pod.UID != "" {
 		objs, err := c.portIndexer.ByIndex(IndexPortByBoundPod, string(pod.UID))
 		if err != nil {
 			klog.Errorf("failed to list bound ports for pod %s/%s: %v", pod.Namespace, pod.Name, err)

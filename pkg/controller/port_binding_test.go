@@ -313,6 +313,38 @@ func TestPodDeleteLeavesUnrelatedVipReservation(t *testing.T) {
 	require.Equal(t, "other.default", got.Labels[util.IPReservedLabel])
 }
 
+func TestSyncKubeOvnNetUnbindsPortAfterAnnotationRemoval(t *testing.T) {
+	subnet := readyPortTestSubnet("port-binding-subnet", "10.0.0.0/24", "10.0.0.1")
+	port := readyPortForPodBinding("removed-port", subnet.Name, "10.0.0.10", "02:00:00:00:00:10")
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: "port-pod", Namespace: "default", UID: "port-pod-uid",
+		Annotations: map[string]string{
+			util.AllocatedAnnotation: "true",
+			util.IPAddressAnnotation: "10.0.0.10",
+			util.LSPNameAnnotation:   port.Name,
+			util.PortAnnotation:      port.Name,
+		},
+	}}
+	port.Status.BoundPod = &kubeovnv1.PortBoundPod{
+		Namespace: pod.Namespace, Name: pod.Name, UID: string(pod.UID), Provider: util.OvnProvider,
+	}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Subnets: []*kubeovnv1.Subnet{subnet}, Ports: []*kubeovnv1.Port{port}, Pods: []*corev1.Pod{pod}, EnablePort: true,
+	})
+	require.NoError(t, err)
+	c := fc.fakeController
+	fc.mockOvnClient.EXPECT().ListNormalLogicalSwitchPorts(true, map[string]string{"pod": "default/port-pod"}).Return(nil, nil)
+	fc.mockOvnClient.EXPECT().RemovePortFromPortGroups(port.Name).Return(nil)
+
+	pod.Annotations[util.PortAnnotation] = ""
+	pod.Annotations[util.LSPNameAnnotation] = ""
+	_, err = c.syncKubeOvnNet(pod, []*kubeovnNet{{Type: providerTypeOriginal, ProviderName: util.OvnProvider, Subnet: subnet}})
+	require.NoError(t, err)
+	got, err := c.config.KubeOvnClient.KubeovnV1().Ports().Get(context.Background(), port.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Nil(t, got.Status.BoundPod)
+}
+
 func TestUnbindPortForPodIgnoresOtherPod(t *testing.T) {
 	subnet := readyPortTestSubnet("port-binding-subnet", "10.0.0.0/24", "10.0.0.1")
 	port := readyPortForPodBinding("owned-port", subnet.Name, "10.0.0.10", "02:00:00:00:00:10")
@@ -501,6 +533,19 @@ func TestUpdatePortBoundPodNode(t *testing.T) {
 	got, err = c.config.KubeOvnClient.KubeovnV1().Ports().Get(context.Background(), port.Name, metav1.GetOptions{})
 	require.NoError(t, err)
 	require.Equal(t, "node-2", got.Status.BoundPod.NodeName)
+}
+
+func TestEnqueueDeletePortWakesBoundPod(t *testing.T) {
+	c := &Controller{addOrUpdatePodQueue: newTypedRateLimitingQueue[string]("AddOrUpdatePod", nil)}
+	t.Cleanup(c.addOrUpdatePodQueue.ShutDown)
+	c.enqueueDelPort(&kubeovnv1.Port{ObjectMeta: metav1.ObjectMeta{Name: "deleted-port"}, Status: kubeovnv1.PortStatus{
+		BoundPod: &kubeovnv1.PortBoundPod{Namespace: "default", Name: "bound-pod"},
+	}})
+	require.Equal(t, 1, c.addOrUpdatePodQueue.Len())
+	key, shutdown := c.addOrUpdatePodQueue.Get()
+	require.False(t, shutdown)
+	c.addOrUpdatePodQueue.Done(key)
+	require.Equal(t, "default/bound-pod", key)
 }
 
 func TestEnqueuePodsByPortWakesReferencingPod(t *testing.T) {
