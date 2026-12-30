@@ -584,7 +584,7 @@ func (c *Controller) fetchSelectedPorts(namespace string, selector *metav1.Label
 			}
 
 			if pod.Annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, podNet.ProviderName)] == "true" {
-				ports = append(ports, ovs.PodNameToPortName(podName, pod.Namespace, podNet.ProviderName))
+				ports = append(ports, ovs.PodLSPName(podName, pod.Namespace, podNet.ProviderName, pod.Annotations))
 				// Pod selected by networkpolicy has its own subnet which is not the default subnet
 				subnets = append(subnets, podNet.Subnet.Name)
 			}

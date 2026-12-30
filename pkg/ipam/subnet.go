@@ -353,6 +353,18 @@ func (s *Subnet) getV6RandomAddress(ippoolName, podName, nicName string, mac *st
 }
 
 func (s *Subnet) GetStaticAddress(podName, nicName string, ip IP, mac *string, force, checkConflict bool) (IP, string, error) {
+	return s.getStaticAddress(podName, nicName, ip, mac, force, checkConflict, nil)
+}
+
+// GetStaticAddressFromPool allocates a static address only when it belongs to
+// the named pool. It is used by resources such as Port that must stay within
+// the subnet's default pool instead of claiming addresses reserved by an
+// IPPool. The caller must hold no subnet lock.
+func (s *Subnet) GetStaticAddressFromPool(podName, nicName string, ip IP, mac *string, force, checkConflict bool, poolName string) (IP, string, error) {
+	return s.getStaticAddress(podName, nicName, ip, mac, force, checkConflict, &poolName)
+}
+
+func (s *Subnet) getStaticAddress(podName, nicName string, ip IP, mac *string, force, checkConflict bool, poolName *string) (IP, string, error) {
 	var v4, v6 bool
 	isAllocated := false
 	s.Mutex.Lock()
@@ -417,14 +429,21 @@ func (s *Subnet) GetStaticAddress(podName, nicName string, ip IP, mac *string, f
 	}
 
 	var pool *IPPool
-	for _, p := range s.IPPools {
-		if v4 && p.V4IPs.Contains(ip) {
-			pool = p
-			break
+	if poolName != nil {
+		pool = s.IPPools[*poolName]
+		if pool != nil && (!v4 || !pool.V4IPs.Contains(ip)) && (!v6 || !pool.V6IPs.Contains(ip)) {
+			pool = nil
 		}
-		if v6 && p.V6IPs.Contains(ip) {
-			pool = p
-			break
+	} else {
+		for _, p := range s.IPPools {
+			if v4 && p.V4IPs.Contains(ip) {
+				pool = p
+				break
+			}
+			if v6 && p.V6IPs.Contains(ip) {
+				pool = p
+				break
+			}
 		}
 	}
 

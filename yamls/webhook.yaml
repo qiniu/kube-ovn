@@ -166,6 +166,7 @@ webhooks:
       resources:
         - subnets
         - vpcs
+        - ports
         - vips
         - vpc-nat-gateways
         - iptables-eips

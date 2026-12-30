@@ -112,6 +112,9 @@ type Configuration struct {
 	EnableOVNIPSec              bool
 	CertManagerIPSecCert        bool
 	EnableLiveMigrationOptimize bool
+	// EnablePort enables the Port CRD controller. The Port abstraction itself is
+	// always used by pod allocation; this gate controls standalone Port resources.
+	EnablePort bool
 
 	ExternalGatewaySwitch   string
 	ExternalGatewayConfigNS string
@@ -218,6 +221,7 @@ func ParseFlags() (*Configuration, error) {
 		argEnableOVNIPSec              = pflag.Bool("enable-ovn-ipsec", false, "Whether to enable ovn ipsec")
 		argCertManagerIPSecCert        = pflag.Bool("cert-manager-ipsec-cert", false, "Whether to use cert-manager for signing IPSec certificates")
 		argEnableLiveMigrationOptimize = pflag.Bool("enable-live-migration-optimize", true, "Whether to enable kubevirt live migration optimize")
+		argEnablePort                  = pflag.Bool("enable-port", false, "Enable the Port CRD controller for independently allocated ports")
 
 		argExternalGatewayConfigNS = pflag.String("external-gateway-config-ns", "kube-system", "The namespace of configmap external-gateway-config, default: kube-system")
 		argExternalGatewaySwitch   = pflag.String("external-gateway-switch", "external", "The name of the external gateway switch which is a ovs bridge to provide external network, default: external")
@@ -329,6 +333,7 @@ func ParseFlags() (*Configuration, error) {
 		EnableOVNIPSec:                 *argEnableOVNIPSec,
 		CertManagerIPSecCert:           *argCertManagerIPSecCert,
 		EnableLiveMigrationOptimize:    *argEnableLiveMigrationOptimize,
+		EnablePort:                     *argEnablePort,
 		BfdMinTx:                       *argBfdMinTx,
 		BfdMinRx:                       *argBfdMinRx,
 		BfdDetectMult:                  *argBfdDetectMult,

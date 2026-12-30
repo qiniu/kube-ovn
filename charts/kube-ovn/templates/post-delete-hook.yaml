@@ -29,6 +29,7 @@ rules:
       - subnets
       - vpcs
       - ips
+      - ports
     verbs:
       - get
       - list

@@ -113,7 +113,7 @@ kubectl delete --ignore-not-found clusterrolebinding vpc-dns
 kubectl delete --ignore-not-found sa vpc-dns -n kube-system
 
 # remove finalizers
-for resource_type in subnet vpc ip; do
+for resource_type in subnet vpc ip port; do
   for resource in $(kubectl get "$resource_type" -o name); do
     kubectl patch "$resource" --type='json' -p '[{"op": "replace", "path": "/metadata/finalizers", "value": []}]'
   done
@@ -141,6 +141,7 @@ kubectl delete --ignore-not-found crd \
   qos-policies.kubeovn.io \
   subnets.kubeovn.io \
   vpcs.kubeovn.io \
+  ports.kubeovn.io \
   ips.kubeovn.io
 
 # Remove annotations/labels in namespaces and nodes

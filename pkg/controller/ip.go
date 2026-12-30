@@ -23,6 +23,7 @@ import (
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
+	portmgr "github.com/kubeovn/kube-ovn/pkg/port"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
@@ -266,6 +267,9 @@ func (c *Controller) handleUpdateIP(key string) error {
 			subnet = nil
 		}
 		portName := cachedIP.Name
+		podKey := fmt.Sprintf("%s/%s", cachedIP.Spec.Namespace, cachedIP.Spec.PodName)
+		deleteLSP := isOvnSubnet(subnet)
+		var sgList []string
 		if isOvnSubnet(subnet) {
 			port, err := c.OVNNbClient.GetLogicalSwitchPort(portName, true)
 			if err != nil {
@@ -273,27 +277,29 @@ func (c *Controller) handleUpdateIP(key string) error {
 				return err
 			}
 			if port != nil {
-				klog.Infof("delete ip cr lsp %s from switch %s", portName, subnet.Name)
-				if err := c.OVNNbClient.DeleteLogicalSwitchPort(portName); err != nil {
-					klog.Errorf("failed to delete ip cr lsp %s from switch %s: %v", portName, subnet.Name, err)
-					return err
-				}
-				klog.V(3).Infof("sync sg for deleted port %s", portName)
-				sgList, err := c.getPortSg(port)
-				if err != nil {
+				if sgList, err = c.getPortSg(port); err != nil {
 					klog.Errorf("get port sg failed, %v", err)
 					return err
 				}
-				for _, sgName := range sgList {
-					if sgName != "" {
-						c.syncSgPortsQueue.Add(sgName)
-					}
+			}
+		}
+		klog.Infof("ip cr %s release ipam pod key %s from subnet %s", cachedIP.Name, podKey, cachedIP.Spec.Subnet)
+		if err = c.portManager.Release(portmgr.ReleaseRequest{
+			Key:       podKey,
+			PortName:  portName,
+			Subnet:    cachedIP.Spec.Subnet,
+			DeleteLSP: deleteLSP,
+			ReleaseIP: true,
+		}); err != nil {
+			return err
+		}
+		if c.syncSgPortsQueue != nil {
+			for _, sgName := range sgList {
+				if sgName != "" {
+					c.syncSgPortsQueue.Add(sgName)
 				}
 			}
 		}
-		podKey := fmt.Sprintf("%s/%s", cachedIP.Spec.Namespace, cachedIP.Spec.PodName)
-		klog.Infof("ip cr %s release ipam pod key %s from subnet %s", cachedIP.Name, podKey, cachedIP.Spec.Subnet)
-		c.ipam.ReleaseAddressByNic(podKey, portName, cachedIP.Spec.Subnet)
 		if err = c.handleDelIPFinalizer(cachedIP); err != nil {
 			klog.Errorf("failed to handle del ip finalizer %v", err)
 			return err
@@ -351,13 +357,19 @@ func (c *Controller) acquireIPAddress(subnetName, name, nicName string) (string,
 	var skippedAddrs []string
 	var v4ip, v6ip, mac string
 	checkConflict := true
-	var err error
 	for {
-		v4ip, v6ip, mac, err = c.ipam.GetRandomAddress(name, nicName, nil, subnetName, "", skippedAddrs, checkConflict)
+		allocation, err := c.portManager.Allocate(portmgr.AllocateRequest{
+			Key:              name,
+			PortName:         nicName,
+			Subnet:           subnetName,
+			SkippedAddresses: skippedAddrs,
+			CheckConflict:    checkConflict,
+		})
 		if err != nil {
 			klog.Error(err)
 			return "", "", "", err
 		}
+		v4ip, v6ip, mac = allocation.V4IPAddress, allocation.V6IPAddress, allocation.MACAddress
 
 		ipv4OK, ipv6OK, err := c.validatePodIP(name, subnetName, v4ip, v6ip)
 		if err != nil {
@@ -388,10 +400,21 @@ func (c *Controller) acquireStaticIPAddress(subnetName, name, nicName, ip string
 		}
 	}
 
-	if v4ip, v6ip, mac, err = c.ipam.GetStaticAddress(name, nicName, ip, macPointer, subnetName, checkConflict); err != nil {
+	v4Req, v6Req := util.SplitStringIP(ip)
+	allocation, err := c.portManager.Allocate(portmgr.AllocateRequest{
+		Key:           name,
+		PortName:      nicName,
+		Subnet:        subnetName,
+		V4IPAddress:   v4Req,
+		V6IPAddress:   v6Req,
+		MACAddress:    macPointer,
+		CheckConflict: checkConflict,
+	})
+	if err != nil {
 		klog.Errorf("failed to get static virtual ip '%s', mac '%s', subnet '%s', %v", ip, mac, subnetName, err)
 		return "", "", "", err
 	}
+	v4ip, v6ip, mac = allocation.V4IPAddress, allocation.V6IPAddress, allocation.MACAddress
 	return v4ip, v6ip, mac, nil
 }
 

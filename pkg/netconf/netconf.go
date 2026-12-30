@@ -10,11 +10,13 @@ import (
 
 type NetConf struct {
 	types.NetConf
-	DisableIPAM  bool            `json:"disableIPAM,omitempty"`
-	ServerSocket string          `json:"server_socket,omitempty"`
-	Provider     string          `json:"provider,omitempty"`
-	Routes       []request.Route `json:"routes,omitempty"`
-	IPAM         *IPAMConf       `json:"ipam,omitempty"`
+	DisableIPAM  bool                         `json:"disableIPAM,omitempty"`
+	ServerSocket string                       `json:"server_socket,omitempty"`
+	Provider     string                       `json:"provider,omitempty"`
+	PortName     string                       `json:"portName,omitempty"`
+	Args         map[string]map[string]string `json:"args,omitempty"`
+	Routes       []request.Route              `json:"routes,omitempty"`
+	IPAM         *IPAMConf                    `json:"ipam,omitempty"`
 	// PciAddrs in case of using sriov
 	DeviceID string `json:"deviceID,omitempty"`
 	VfDriver string `json:"vf_driver,omitempty"`

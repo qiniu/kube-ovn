@@ -801,6 +801,10 @@ kind-install-anp-dns-resolver: kind-load-image
 	kubectl apply -f "$(CNP_CR_YAML)"
 	@$(MAKE) ENABLE_ANP=true ENABLE_DNS_NAME_RESOLVER=true kind-install
 
+.PHONY: kind-install-port
+kind-install-port: kind-load-image
+	@$(MAKE) ENABLE_PORT=true kind-install
+
 .PHONY: kind-reload
 kind-reload: kind-reload-ovs
 	kubectl delete pod -n kube-system -l app=kube-ovn-controller

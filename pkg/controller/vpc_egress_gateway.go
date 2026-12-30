@@ -662,7 +662,7 @@ func (c *Controller) reconcileVpcEgressGatewayOVNRoutes(gw *kubeovnv1.VpcEgressG
 					continue
 				}
 				podName := c.getNameByPod(pod)
-				ports.Insert(ovs.PodNameToPortName(podName, pod.Namespace, util.OvnProvider))
+				ports.Insert(ovs.PodLSPName(podName, pod.Namespace, util.OvnProvider, pod.Annotations))
 			}
 		}
 	}

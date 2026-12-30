@@ -62,6 +62,10 @@ type OvnFipListerExpansion interface{}
 // OvnSnatRuleLister.
 type OvnSnatRuleListerExpansion interface{}
 
+// PortListerExpansion allows custom methods to be added to
+// PortLister.
+type PortListerExpansion interface{}
+
 // ProviderNetworkListerExpansion allows custom methods to be added to
 // ProviderNetworkLister.
 type ProviderNetworkListerExpansion interface{}

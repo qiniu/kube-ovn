@@ -26,6 +26,38 @@ func PodNameToPortName(pod, namespace, provider string) string {
 	return fmt.Sprintf("%s.%s.%s", pod, namespace, provider)
 }
 
+// PodLSPName returns the logical switch port name for a pod NIC. A pod that
+// selects a Port CR uses that Port's name; otherwise it keeps the legacy
+// pod.namespace[.provider] name.
+func PodLSPName(pod, namespace, provider string, annotations map[string]string) string {
+	if annotations != nil {
+		if lspName := annotations[fmt.Sprintf(util.LSPNameAnnotationTemplate, provider)]; lspName != "" {
+			return lspName
+		}
+	}
+	return PodNameToPortName(pod, namespace, provider)
+}
+
+// PodUsesPort reports whether the pod NIC is redirected to a Port CR.
+func PodUsesPort(annotations map[string]string, provider string) bool {
+	// Non-OVN bindings have a committed marker but no LSP name.
+	_, bound := annotations[fmt.Sprintf(util.LSPNameAnnotationTemplate, provider)]
+	return bound
+}
+
+// PodHasPortReference reports whether any pod NIC is redirected to a Port CR.
+func PodHasPortReference(annotations map[string]string) bool {
+	for key, value := range annotations {
+		if value == "" {
+			continue
+		}
+		if strings.HasSuffix(key, ".kubernetes.io/port") || strings.HasSuffix(key, ".kubernetes.io/lsp_name") {
+			return true
+		}
+	}
+	return false
+}
+
 func GetLocalnetName(subnet string) string {
 	return "localnet." + subnet
 }
