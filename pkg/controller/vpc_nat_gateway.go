@@ -161,6 +161,14 @@ func (c *Controller) enqueueAddOrUpdateVpcNatGwByName(gwName, reason string) {
 	c.addOrUpdateVpcNatGatewayQueue.Add(gwName)
 }
 
+func (c *Controller) enqueueNatGwBFDStatusChange(gwName string) {
+	if gwName == "" || c.natGwBFDStatusChangeQueue == nil {
+		return
+	}
+	klog.V(3).Infof("enqueue BFD-triggered HA reconciliation for nat gw %s", gwName)
+	c.natGwBFDStatusChangeQueue.Add(gwName)
+}
+
 func (c *Controller) enqueueUpdateVpcNatGw(oldObj, newObj any) {
 	oldGw := oldObj.(*kubeovnv1.VpcNatGateway)
 	newGw := newObj.(*kubeovnv1.VpcNatGateway)
@@ -848,6 +856,43 @@ func (c *Controller) handleAddOrUpdateVpcNatGw(key string) error {
 	// Return backfillErr last so the StatefulSet work above is always attempted,
 	// but the work queue still retries with rate-limited backoff if backfill failed.
 	return backfillErr
+}
+
+func (c *Controller) handleNatGwBFDStatusChange(key string) error {
+	startedAt := time.Now()
+	c.vpcNatGwKeyMutex.LockKey(key)
+	defer func() { _ = c.vpcNatGwKeyMutex.UnlockKey(key) }()
+	lockAcquiredAt := time.Now()
+
+	gw, err := c.vpcNatGatewayLister.Get(key)
+	if err != nil {
+		if k8serrors.IsNotFound(err) {
+			return nil
+		}
+		klog.Errorf("failed to get nat gw %s after BFD status change: %v", key, err)
+		return err
+	}
+	if !gw.DeletionTimestamp.IsZero() || !util.IsNatGwActiveBackup(gw) || !gw.Spec.BFD.Enabled {
+		return nil
+	}
+
+	pods, err := c.listNatGwPods(gw)
+	if err != nil {
+		klog.Errorf("failed to list pods for BFD-triggered HA reconciliation of nat gw %s: %v", key, err)
+		return err
+	}
+
+	klog.Infof("start BFD-triggered HA reconciliation for nat gw %s after %s gateway-lock wait", key, lockAcquiredAt.Sub(startedAt))
+	if err = c.reconcileNatGwHA(gw, pods); err != nil {
+		klog.Errorf("failed BFD-triggered HA reconciliation for nat gw %s: %v", key, err)
+		return err
+	}
+	if err = c.patchNatGwStatus(key); err != nil {
+		klog.Errorf("failed to patch status after BFD-triggered HA reconciliation for nat gw %s: %v", key, err)
+		return err
+	}
+	klog.Infof("completed BFD-triggered HA reconciliation for nat gw %s in %s", key, time.Since(startedAt))
+	return nil
 }
 
 func (c *Controller) rejectStaleVpcNatGwQoSGeneration(gw *kubeovnv1.VpcNatGateway) error {

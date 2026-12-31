@@ -466,6 +466,47 @@ func TestNatGwActiveBackupRePromotesAfterDemotionMetadataPatchFails(t *testing.T
 	assert.Equal(t, []string{"a eip-add 192.0.2.10/24"}, recorder.take())
 }
 
+func TestNatGwBFDStatusChangeUsesDedicatedQueue(t *testing.T) {
+	bfdQueue := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]())
+	defer bfdQueue.ShutDown()
+	reconcileQueue := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]())
+	defer reconcileQueue.ShutDown()
+	c := &Controller{
+		addOrUpdateVpcNatGatewayQueue: reconcileQueue,
+		natGwBFDStatusChangeQueue:     bfdQueue,
+	}
+
+	c.enqueueNatGwBFDStatusChange("gw")
+	c.enqueueNatGwBFDStatusChange("gw")
+	c.enqueueNatGwBFDStatusChange("")
+
+	require.Equal(t, 1, bfdQueue.Len(), "repeated BFD events should coalesce by gateway")
+	require.Zero(t, reconcileQueue.Len(), "BFD events should bypass the general reconcile queue")
+	key, shutdown := bfdQueue.Get()
+	require.False(t, shutdown)
+	require.Equal(t, "gw", key)
+	bfdQueue.Done(key)
+}
+
+func TestHandleNatGwBFDStatusChangeSkipsUnsupportedGateway(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		mode kubeovnv1.VpcNatGatewayHAMode
+		bfd  bool
+	}{
+		{name: "active active", mode: kubeovnv1.VpcNatGatewayHAModeActiveActive, bfd: true},
+		{name: "bfd disabled", mode: kubeovnv1.VpcNatGatewayHAModeActiveBackup, bfd: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			gw := newActiveBackupTestGateway(tt.mode)
+			gw.Spec.BFD.Enabled = tt.bfd
+			fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{VpcNatGateways: []*kubeovnv1.VpcNatGateway{gw}})
+			require.NoError(t, err)
+			require.NoError(t, fc.fakeController.handleNatGwBFDStatusChange(gw.Name))
+		})
+	}
+}
+
 func TestCreateEipInPodFollowsActiveReplica(t *testing.T) {
 	const eip = "192.0.2.20/24"
 	a := newActiveBackupTestPod("a", "node-a", "10.0.0.10", 2*time.Hour)
