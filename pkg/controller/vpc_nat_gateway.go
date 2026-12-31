@@ -161,6 +161,14 @@ func (c *Controller) enqueueAddOrUpdateVpcNatGwByName(gwName, reason string) {
 	c.addOrUpdateVpcNatGatewayQueue.Add(gwName)
 }
 
+func (c *Controller) enqueueNatGwBFDStatusChange(gwName string) {
+	if gwName == "" || c.natGwBFDStatusChangeQueue == nil {
+		return
+	}
+	klog.V(3).Infof("enqueue BFD-triggered HA reconciliation for nat gw %s", gwName)
+	c.natGwBFDStatusChangeQueue.Add(gwName)
+}
+
 func (c *Controller) enqueueUpdateVpcNatGw(oldObj, newObj any) {
 	oldGw := oldObj.(*kubeovnv1.VpcNatGateway)
 	newGw := newObj.(*kubeovnv1.VpcNatGateway)
@@ -848,6 +856,43 @@ func (c *Controller) handleAddOrUpdateVpcNatGw(key string) error {
 	// Return backfillErr last so the StatefulSet work above is always attempted,
 	// but the work queue still retries with rate-limited backoff if backfill failed.
 	return backfillErr
+}
+
+func (c *Controller) handleNatGwBFDStatusChange(key string) error {
+	startedAt := time.Now()
+	c.vpcNatGwKeyMutex.LockKey(key)
+	defer func() { _ = c.vpcNatGwKeyMutex.UnlockKey(key) }()
+	lockAcquiredAt := time.Now()
+
+	gw, err := c.vpcNatGatewayLister.Get(key)
+	if err != nil {
+		if k8serrors.IsNotFound(err) {
+			return nil
+		}
+		klog.Errorf("failed to get nat gw %s after BFD status change: %v", key, err)
+		return err
+	}
+	if !gw.DeletionTimestamp.IsZero() || !util.IsNatGwActiveBackup(gw) || !gw.Spec.BFD.Enabled {
+		return nil
+	}
+
+	pods, err := c.listNatGwPods(gw)
+	if err != nil {
+		klog.Errorf("failed to list pods for BFD-triggered HA reconciliation of nat gw %s: %v", key, err)
+		return err
+	}
+
+	klog.Infof("start BFD-triggered HA reconciliation for nat gw %s after %s gateway-lock wait", key, lockAcquiredAt.Sub(startedAt))
+	if err = c.reconcileNatGwHA(gw, pods); err != nil {
+		klog.Errorf("failed BFD-triggered HA reconciliation for nat gw %s: %v", key, err)
+		return err
+	}
+	if err = c.patchNatGwStatus(key); err != nil {
+		klog.Errorf("failed to patch status after BFD-triggered HA reconciliation for nat gw %s: %v", key, err)
+		return err
+	}
+	klog.Infof("completed BFD-triggered HA reconciliation for nat gw %s in %s", key, time.Since(startedAt))
+	return nil
 }
 
 func (c *Controller) rejectStaleVpcNatGwQoSGeneration(gw *kubeovnv1.VpcNatGateway) error {
@@ -1883,8 +1928,11 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 		sts.Spec.Template.Spec.Containers = append(sts.Spec.Template.Spec.Containers, bfdContainer)
 	}
 	if util.IsNatGwConntrackSyncEnabled(gw) {
-		sts.Spec.Template.Spec.Containers = append(sts.Spec.Template.Spec.Containers,
-			genNatGwConntrackdContainer(vpcNatImage, util.NatGwConntrackSyncGroup(gw), util.NatGwConntrackSyncPort(gw)))
+		container := genNatGwConntrackdContainer(vpcNatImage, util.NatGwConntrackSyncGroup(gw), util.NatGwConntrackSyncPort(gw))
+		if util.IsNatGwActiveBackup(gw) {
+			container.Env = append(container.Env, corev1.EnvVar{Name: natGwConntrackHAModeEnv, Value: string(kubeovnv1.VpcNatGatewayHAModeActiveBackup)})
+		}
+		sts.Spec.Template.Spec.Containers = append(sts.Spec.Template.Spec.Containers, container)
 	}
 
 	// Mount NAT gateway scripts from host path if configured.
@@ -2138,6 +2186,9 @@ func getNatGwNextHops(gw *kubeovnv1.VpcNatGateway, pods []*corev1.Pod) (map[stri
 	nextHops := make(map[string]string)
 	for _, pod := range pods {
 		if pod.Status.Phase != corev1.PodRunning || pod.DeletionTimestamp != nil {
+			continue
+		}
+		if natGwPodNeedsActiveActiveConntrackRollout(gw, pod) {
 			continue
 		}
 		ready := true

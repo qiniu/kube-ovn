@@ -149,6 +149,7 @@ type Controller struct {
 	vpcNatGatewayLister           kubeovnlister.VpcNatGatewayLister
 	vpcNatGatewaySynced           cache.InformerSynced
 	addOrUpdateVpcNatGatewayQueue workqueue.TypedRateLimitingInterface[string]
+	natGwBFDStatusChangeQueue     workqueue.TypedRateLimitingInterface[string]
 	delVpcNatGatewayQueue         workqueue.TypedRateLimitingInterface[string]
 	initVpcNatGatewayQueue        workqueue.TypedRateLimitingInterface[string]
 	updateVpcEipQueue             workqueue.TypedRateLimitingInterface[string]
@@ -164,6 +165,9 @@ type Controller struct {
 	// execNatGwRulesInPods). Tests substitute it to observe what a reconciler programs without a
 	// kubelet; nil uses execNatGwRules.
 	execRulesInPod func(pod *corev1.Pod, operation string, rules []string) error
+	// execNatGwConntrack runs one ActiveBackup conntrackd role transition. Tests substitute it
+	// because the command executes in a separate sidecar container.
+	execNatGwConntrack func(pod *corev1.Pod, action string) error
 
 	vpcEgressGatewayLister           kubeovnlister.VpcEgressGatewayLister
 	vpcEgressGatewaySynced           cache.InformerSynced
@@ -546,6 +550,7 @@ func Run(ctx context.Context, config *Configuration) {
 		vpcNatGatewayLister:              vpcNatGatewayInformer.Lister(),
 		vpcNatGatewaySynced:              vpcNatGatewayInformer.Informer().HasSynced,
 		addOrUpdateVpcNatGatewayQueue:    newTypedRateLimitingQueue("AddOrUpdateVpcNatGw", custCrdRateLimiter),
+		natGwBFDStatusChangeQueue:        newTypedRateLimitingQueue("NatGwBFDStatusChange", custCrdRateLimiter),
 		initVpcNatGatewayQueue:           newTypedRateLimitingQueue("InitVpcNatGw", custCrdRateLimiter),
 		delVpcNatGatewayQueue:            newTypedRateLimitingQueue("DeleteVpcNatGw", custCrdRateLimiter),
 		updateVpcEipQueue:                newTypedRateLimitingQueue("UpdateVpcEip", custCrdRateLimiter),
@@ -1310,6 +1315,7 @@ func (c *Controller) shutdown() {
 	c.delVpcQueue.ShutDown()
 
 	c.addOrUpdateVpcNatGatewayQueue.ShutDown()
+	c.natGwBFDStatusChangeQueue.ShutDown()
 	c.initVpcNatGatewayQueue.ShutDown()
 	c.delVpcNatGatewayQueue.ShutDown()
 	c.updateVpcEipQueue.ShutDown()
@@ -1419,6 +1425,9 @@ func (c *Controller) startWorkers(ctx context.Context) {
 	go wait.Until(runWorker("update status of vpc", c.updateVpcStatusQueue, c.handleUpdateVpcStatus), time.Second, ctx.Done())
 
 	go wait.Until(runWorker("add/update vpc nat gateway", c.addOrUpdateVpcNatGatewayQueue, c.handleAddOrUpdateVpcNatGw), time.Second, ctx.Done())
+	for range c.config.WorkerNum {
+		go wait.Until(runWorker("fail over vpc nat gateway on BFD status change", c.natGwBFDStatusChangeQueue, c.handleNatGwBFDStatusChange), time.Second, ctx.Done())
+	}
 	go wait.Until(runWorker("init vpc nat gateway", c.initVpcNatGatewayQueue, c.handleInitVpcNatGw), time.Second, ctx.Done())
 	go wait.Until(runWorker("delete vpc nat gateway", c.delVpcNatGatewayQueue, c.handleDelVpcNatGw), time.Second, ctx.Done())
 	go wait.Until(runWorker("add/update vpc egress gateway", c.addOrUpdateVpcEgressGatewayQueue, c.handleAddOrUpdateVpcEgressGateway), time.Second, ctx.Done())
@@ -1555,7 +1564,7 @@ func (c *Controller) startWorkers(ctx context.Context) {
 	// fail ActiveBackup NAT gateways over as soon as BFD detects the failure of their active replica
 	if notifier, ok := c.OVNNbClient.(interface{ OnNatGwBFDStatusChange(func(string)) }); ok {
 		notifier.OnNatGwBFDStatusChange(func(gateway string) {
-			c.enqueueAddOrUpdateVpcNatGwByName(gateway, "bfd-status-change")
+			c.enqueueNatGwBFDStatusChange(gateway)
 		})
 	}
 	// TODO: we should merge these two vpc nat config into one config and resync them together

@@ -662,11 +662,11 @@ func (c *Controller) createEipInPod(dp, addrV4, ns string) error {
 			return err
 		}
 		activeOnly := err == nil && util.IsNatGwActiveBackup(fresh)
-		return c.createEipInPods(dp, addrV4, ns, activeOnly)
+		return c.createEipInPods(dp, addrV4, ns, activeOnly, fresh)
 	})
 }
 
-func (c *Controller) createEipInPods(dp, addrV4, ns string, activeOnly bool) error {
+func (c *Controller) createEipInPods(dp, addrV4, ns string, activeOnly bool, gw *kubeovnv1.VpcNatGateway) error {
 	gwPods, err := c.getNatGwPods(dp, ns, false)
 	if err != nil {
 		klog.Error(err)
@@ -693,6 +693,14 @@ func (c *Controller) createEipInPods(dp, addrV4, ns string, activeOnly bool) err
 			}
 		}
 		gwPods = activePods
+	} else if gw != nil {
+		activeActivePods := make([]*corev1.Pod, 0, len(gwPods))
+		for _, pod := range gwPods {
+			if !natGwPodNeedsActiveActiveConntrackRollout(gw, pod) {
+				activeActivePods = append(activeActivePods, pod)
+			}
+		}
+		gwPods = activeActivePods
 	}
 	return c.execNatGwRulesInPods(gwPods, natGwEipAdd, []string{addrV4})
 }

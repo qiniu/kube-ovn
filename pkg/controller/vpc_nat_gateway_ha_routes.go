@@ -112,6 +112,9 @@ func natGwHANextHops(gw *kubeovnv1.VpcNatGateway, pods []*corev1.Pod) map[string
 		if pod.Status.Phase != corev1.PodRunning || pod.DeletionTimestamp != nil {
 			continue
 		}
+		if natGwPodNeedsActiveActiveConntrackRollout(gw, pod) {
+			continue
+		}
 		if natGwPodPendingInit(pod) || (!gw.Spec.BFD.Enabled && !podReady(pod)) {
 			continue
 		}

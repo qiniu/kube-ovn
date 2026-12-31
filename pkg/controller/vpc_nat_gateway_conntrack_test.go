@@ -104,16 +104,18 @@ func TestGenNatGwStatefulSetConntrackSync(t *testing.T) {
 		}
 		assert.Equal(t, util.GenNatGwConntrackSyncGroup(string(gw.UID)), envMap["CONNTRACK_SYNC_GROUP"])
 		assert.Equal(t, "3780", envMap["CONNTRACK_SYNC_PORT"])
+		assert.NotContains(t, envMap, natGwConntrackHAModeEnv)
 		assert.Equal(t, vpcNatImage, container.Image)
 	})
 
-	t.Run("configured group and port are used", func(t *testing.T) {
+	t.Run("active backup uses the external cache and configured channel", func(t *testing.T) {
 		controller := newConntrackSyncTestController(t)
 		gw := newConntrackSyncTestGateway(2, kubeovnv1.VpcNatGatewayConntrackSyncConfig{
 			Enabled:        true,
 			MulticastGroup: "239.9.9.9",
 			Port:           4000,
 		})
+		gw.Spec.HAMode = kubeovnv1.VpcNatGatewayHAModeActiveBackup
 
 		deploy, err := controller.genNatGwStatefulSet(gw, nil, 0)
 		require.NoError(t, err)
@@ -126,6 +128,7 @@ func TestGenNatGwStatefulSetConntrackSync(t *testing.T) {
 		}
 		assert.Equal(t, "239.9.9.9", envMap["CONNTRACK_SYNC_GROUP"])
 		assert.Equal(t, "4000", envMap["CONNTRACK_SYNC_PORT"])
+		assert.Equal(t, "ActiveBackup", envMap[natGwConntrackHAModeEnv])
 	})
 }
 

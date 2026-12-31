@@ -13,8 +13,11 @@ import (
 	"go.uber.org/mock/gomock"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	set "k8s.io/apimachinery/pkg/util/sets"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/util/workqueue"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
@@ -50,6 +53,14 @@ func newActiveBackupTestGateway(mode kubeovnv1.VpcNatGatewayHAMode) *kubeovnv1.V
 		ObjectMeta: metav1.ObjectMeta{Name: "gw"},
 		Spec:       kubeovnv1.VpcNatGatewaySpec{Replicas: 2, HAMode: mode},
 	}
+}
+
+func addActiveBackupConntrackd(pod *corev1.Pod, state corev1.ContainerState) {
+	pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{
+		Name: "conntrackd",
+		Env:  []corev1.EnvVar{{Name: natGwConntrackHAModeEnv, Value: string(kubeovnv1.VpcNatGatewayHAModeActiveBackup)}},
+	})
+	pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, corev1.ContainerStatus{Name: "conntrackd", State: state})
 }
 
 func TestElectNatGwActivePod(t *testing.T) {
@@ -136,19 +147,26 @@ func TestGetNatGwNextHops(t *testing.T) {
 	unready.Status.Conditions[0].Status = corev1.ConditionFalse
 	uninitialized := newActiveBackupTestPod("c", "node-c", "10.0.0.12", time.Hour)
 	delete(uninitialized.Annotations, util.VpcNatGatewayInitAnnotation)
-	pods := []*corev1.Pod{ready, unready, uninitialized}
+	legacy := newActiveBackupTestPod("d", "node-d", "10.0.0.13", time.Hour)
+	addActiveBackupConntrackd(legacy, corev1.ContainerState{Running: &corev1.ContainerStateRunning{}})
+	pods := []*corev1.Pod{ready, unready, uninitialized, legacy}
 
 	gw := newActiveBackupTestGateway(kubeovnv1.VpcNatGatewayHAModeActiveActive)
+	gw.Spec.ConntrackSync.Enabled = true
 	nextHops := natGwHANextHops(gw, pods)
 
 	assert.Equal(t, map[string]string{"10.0.0.10": "10.0.0.10"}, nextHops,
-		"without BFD the ready replicas are routed to")
+		"a replica with the old ActiveBackup conntrack configuration is not admitted")
+	otherNextHops, err := getNatGwNextHops(gw, []*corev1.Pod{ready, legacy})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"node-a": "10.0.0.10"}, otherNextHops,
+		"VIP routes also exclude a replica that still uses the ActiveBackup cache")
 
 	gw.Spec.BFD.Enabled = true
 	nextHops = natGwHANextHops(gw, pods)
 
 	assert.Equal(t, map[string]string{"10.0.0.10": "10.0.0.10", "10.0.0.11": "10.0.0.11"}, nextHops,
-		"with BFD the initialized replicas are routed to whatever their readiness, BFD judges them")
+		"BFD may admit an unready replica, but never one with stale conntrack mode")
 }
 
 // newActiveBackupTestController returns a fake controller holding the given gateway replicas and
@@ -341,6 +359,154 @@ func TestNatGwActiveBackupEipMoves(t *testing.T) {
 	require.NotContains(t, a.Finalizers, natGwOwnerFinalizer)
 }
 
+func TestNatGwActiveBackupFailsOverWhenFormerConntrackdIsUnavailable(t *testing.T) {
+	a := newActiveBackupTestPod("a", "node-a", "10.0.0.10", 2*time.Hour)
+	b := newActiveBackupTestPod("b", "node-b", "10.0.0.11", time.Hour)
+	addActiveBackupConntrackd(a, corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}})
+	addActiveBackupConntrackd(b, corev1.ContainerState{Running: &corev1.ContainerStateRunning{}})
+	a.Status.Conditions[0].Status = corev1.ConditionFalse
+	a.Annotations[util.VpcNatGatewayActiveAnnotation] = natGwRoleActive
+	a.Finalizers = []string{natGwOwnerFinalizer}
+
+	gw := newActiveBackupTestGateway(kubeovnv1.VpcNatGatewayHAModeActiveBackup)
+	gw.Spec.ConntrackSync.Enabled = true
+	c, recorder := newActiveBackupEipTestController(t, gw, a, b)
+	var transitions []string
+	c.execNatGwConntrack = func(pod *corev1.Pod, action string) error {
+		transitions = append(transitions, pod.Name+" "+action)
+		if pod == a && action == "demote" {
+			return errors.New("container is not running")
+		}
+		return nil
+	}
+
+	active, err := c.reconcileNatGwActiveBackup(gw, []*corev1.Pod{a, b})
+	require.NoError(t, err)
+	require.Equal(t, b, active)
+	assert.Equal(t, []string{"a eip-release 192.0.2.10", "b eip-add 192.0.2.10/24"}, recorder.take())
+	assert.Equal(t, []string{"a demote", "b promote"}, transitions)
+	assert.Equal(t, [2]string{natGwRoleActive, natGwActiveDeletionCost}, natGwTestRoles(t, c, b)["b"])
+}
+
+func TestNatGwActiveBackupRePromotesAnnotatedActivePod(t *testing.T) {
+	a := newActiveBackupTestPod("a", "node-a", "10.0.0.10", 2*time.Hour)
+	b := newActiveBackupTestPod("b", "node-b", "10.0.0.11", time.Hour)
+	addActiveBackupConntrackd(a, corev1.ContainerState{Running: &corev1.ContainerStateRunning{}})
+	addActiveBackupConntrackd(b, corev1.ContainerState{Running: &corev1.ContainerStateRunning{}})
+	a.Annotations[util.VpcNatGatewayActiveAnnotation] = natGwRoleActive
+	a.Finalizers = []string{natGwOwnerFinalizer}
+	b.Annotations[util.VpcNatGatewayActiveAnnotation] = natGwRoleStandby
+
+	gw := newActiveBackupTestGateway(kubeovnv1.VpcNatGatewayHAModeActiveBackup)
+	gw.Spec.ConntrackSync.Enabled = true
+	c, _ := newActiveBackupEipTestController(t, gw, a, b)
+	var transitions []string
+	c.execNatGwConntrack = func(pod *corev1.Pod, action string) error {
+		transitions = append(transitions, pod.Name+" "+action)
+		return nil
+	}
+
+	active, err := c.reconcileNatGwActiveBackup(gw, []*corev1.Pod{a, b})
+	require.NoError(t, err)
+	require.Equal(t, a, active)
+	assert.Equal(t, []string{"a promote"}, transitions,
+		"the active annotation does not prove the sidecar still has its promotion marker")
+}
+
+func TestNatGwActiveBackupRePromotesAfterDemotionMetadataPatchFails(t *testing.T) {
+	a := newActiveBackupTestPod("a", "node-a", "10.0.0.10", 2*time.Hour)
+	b := newActiveBackupTestPod("b", "node-b", "10.0.0.11", time.Hour)
+	addActiveBackupConntrackd(a, corev1.ContainerState{Running: &corev1.ContainerStateRunning{}})
+	addActiveBackupConntrackd(b, corev1.ContainerState{Running: &corev1.ContainerStateRunning{}})
+	a.Annotations[util.VpcNatGatewayActiveAnnotation] = natGwRoleActive
+	a.Annotations[corev1.PodDeletionCost] = natGwActiveDeletionCost
+	a.Finalizers = []string{natGwOwnerFinalizer}
+	b.Annotations[util.VpcNatGatewayActiveAnnotation] = natGwRoleStandby
+	a.Status.Conditions[0].Status = corev1.ConditionFalse
+
+	gw := newActiveBackupTestGateway(kubeovnv1.VpcNatGatewayHAModeActiveBackup)
+	gw.Spec.ConntrackSync.Enabled = true
+	c, recorder := newActiveBackupEipTestController(t, gw, a, b)
+	client, ok := c.config.KubeClient.(*k8sfake.Clientset)
+	require.True(t, ok)
+	demoted, patchFailed := false, false
+	client.PrependReactor("patch", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if demoted && !patchFailed && action.(k8stesting.PatchAction).GetName() == a.Name {
+			patchFailed = true
+			return true, nil, errors.New("injected Pod metadata patch failure")
+		}
+		return false, nil, nil
+	})
+	var transitions []string
+	activeMarker := true
+	c.execNatGwConntrack = func(pod *corev1.Pod, action string) error {
+		transitions = append(transitions, pod.Name+" "+action)
+		if pod == a {
+			activeMarker = action == "promote"
+			if action == "demote" {
+				demoted = true
+			}
+		}
+		return nil
+	}
+
+	active, err := c.reconcileNatGwActiveBackup(gw, []*corev1.Pod{a, b})
+	require.ErrorContains(t, err, "injected Pod metadata patch failure")
+	require.Nil(t, active)
+	require.False(t, activeMarker)
+	assert.Equal(t, [2]string{natGwRoleActive, natGwActiveDeletionCost}, natGwTestRoles(t, c, a)["a"])
+	recorder.take()
+
+	a.Status.Conditions[0].Status = corev1.ConditionTrue
+	active, err = c.reconcileNatGwActiveBackup(gw, []*corev1.Pod{a, b})
+	require.NoError(t, err)
+	require.Equal(t, a, active)
+	require.True(t, activeMarker)
+	assert.Equal(t, []string{"a demote", "a promote"}, transitions)
+	assert.Equal(t, []string{"a eip-add 192.0.2.10/24"}, recorder.take())
+}
+
+func TestNatGwBFDStatusChangeUsesDedicatedQueue(t *testing.T) {
+	bfdQueue := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]())
+	defer bfdQueue.ShutDown()
+	reconcileQueue := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]())
+	defer reconcileQueue.ShutDown()
+	c := &Controller{
+		addOrUpdateVpcNatGatewayQueue: reconcileQueue,
+		natGwBFDStatusChangeQueue:     bfdQueue,
+	}
+
+	c.enqueueNatGwBFDStatusChange("gw")
+	c.enqueueNatGwBFDStatusChange("gw")
+	c.enqueueNatGwBFDStatusChange("")
+
+	require.Equal(t, 1, bfdQueue.Len(), "repeated BFD events should coalesce by gateway")
+	require.Zero(t, reconcileQueue.Len(), "BFD events should bypass the general reconcile queue")
+	key, shutdown := bfdQueue.Get()
+	require.False(t, shutdown)
+	require.Equal(t, "gw", key)
+	bfdQueue.Done(key)
+}
+
+func TestHandleNatGwBFDStatusChangeSkipsUnsupportedGateway(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		mode kubeovnv1.VpcNatGatewayHAMode
+		bfd  bool
+	}{
+		{name: "active active", mode: kubeovnv1.VpcNatGatewayHAModeActiveActive, bfd: true},
+		{name: "bfd disabled", mode: kubeovnv1.VpcNatGatewayHAModeActiveBackup, bfd: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			gw := newActiveBackupTestGateway(tt.mode)
+			gw.Spec.BFD.Enabled = tt.bfd
+			fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{VpcNatGateways: []*kubeovnv1.VpcNatGateway{gw}})
+			require.NoError(t, err)
+			require.NoError(t, fc.fakeController.handleNatGwBFDStatusChange(gw.Name))
+		})
+	}
+}
+
 func TestCreateEipInPodFollowsActiveReplica(t *testing.T) {
 	const eip = "192.0.2.20/24"
 	a := newActiveBackupTestPod("a", "node-a", "10.0.0.10", 2*time.Hour)
@@ -388,13 +554,37 @@ func TestCreateEipInPodActiveActive(t *testing.T) {
 	const eip = "192.0.2.20/24"
 	a := newActiveBackupTestPod("a", "node-a", "10.0.0.10", 2*time.Hour)
 	b := newActiveBackupTestPod("b", "node-b", "10.0.0.11", time.Hour)
-	// A role left from ActiveBackup mode, before the restoration: the mode decides, not the role
+	addActiveBackupConntrackd(b, corev1.ContainerState{Running: &corev1.ContainerStateRunning{}})
+	// A Pod still running the old conntrack configuration must wait for its rollout replacement.
 	b.Annotations[util.VpcNatGatewayActiveAnnotation] = natGwRoleStandby
 	gw := newActiveBackupTestGateway(kubeovnv1.VpcNatGatewayHAModeActiveActive)
+	gw.Spec.ConntrackSync.Enabled = true
 	c, recorder := newActiveBackupEipTestController(t, gw, a, b)
 
 	require.NoError(t, c.createEipInPod(gw.Name, eip, metav1.NamespaceSystem))
-	assert.ElementsMatch(t, []string{"a eip-add " + eip, "b eip-add " + eip}, recorder.take())
+	assert.Equal(t, []string{"a eip-add " + eip}, recorder.take())
+}
+
+func TestRestoreNatGwActiveActiveWaitsForConntrackRollout(t *testing.T) {
+	old := newActiveBackupTestPod("a", "node-a", "10.0.0.10", 2*time.Hour)
+	current := newActiveBackupTestPod("b", "node-b", "10.0.0.11", time.Hour)
+	addActiveBackupConntrackd(old, corev1.ContainerState{Running: &corev1.ContainerStateRunning{}})
+	old.Annotations[util.VpcNatGatewayActiveAnnotation] = natGwRoleActive
+	old.Finalizers = []string{natGwOwnerFinalizer}
+
+	gw := newActiveBackupTestGateway(kubeovnv1.VpcNatGatewayHAModeActiveActive)
+	gw.Spec.ConntrackSync.Enabled = true
+	c, recorder := newActiveBackupEipTestController(t, gw, old, current)
+	var transitions []string
+	c.execNatGwConntrack = func(pod *corev1.Pod, action string) error {
+		transitions = append(transitions, pod.Name+" "+action)
+		return nil
+	}
+
+	require.NoError(t, c.restoreNatGwActiveActive(gw, []*corev1.Pod{old, current}))
+	assert.Equal(t, []string{"a eip-release 192.0.2.10", "b eip-add 192.0.2.10/24"}, recorder.take())
+	assert.Equal(t, []string{"a demote"}, transitions)
+	assert.Equal(t, map[string]string{"10.0.0.11": "10.0.0.11"}, natGwHANextHops(gw, []*corev1.Pod{old, current}))
 }
 
 func TestNatGwDeletedEipIsNotRestored(t *testing.T) {
