@@ -70,6 +70,33 @@ func natGwPodHasActiveBackupState(pod *corev1.Pod) bool {
 	return controllerutil.ContainsFinalizer(pod, natGwOwnerFinalizer) || natGwPodHasRole(pod) || pod.Annotations[util.VpcNatGatewayHAModeAnnotation] == string(kubeovnv1.VpcNatGatewayHAModeActiveBackup)
 }
 
+func natGwPodUsesActiveBackupConntrack(pod *corev1.Pod) bool {
+	for _, container := range pod.Spec.Containers {
+		if container.Name != "conntrackd" {
+			continue
+		}
+		for _, env := range container.Env {
+			if env.Name == natGwConntrackHAModeEnv && env.Value == string(kubeovnv1.VpcNatGatewayHAModeActiveBackup) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func natGwPodNeedsActiveActiveConntrackRollout(gw *kubeovnv1.VpcNatGateway, pod *corev1.Pod) bool {
+	return util.IsNatGwConntrackSyncEnabled(gw) && !util.IsNatGwActiveBackup(gw) && natGwPodUsesActiveBackupConntrack(pod)
+}
+
+func natGwConntrackdUnavailable(pod *corev1.Pod) bool {
+	for _, status := range pod.Status.ContainerStatuses {
+		if status.Name == "conntrackd" {
+			return status.State.Waiting != nil || status.State.Terminated != nil
+		}
+	}
+	return false
+}
+
 // natGwBFDPaths maps each monitored address family to its reachable next hops.
 // A configured family has an entry even before its first session comes up.
 type natGwBFDPaths map[string]set.Set[string]
@@ -342,10 +369,8 @@ func (c *Controller) reconcileNatGwActiveBackup(gw *kubeovnv1.VpcNatGateway, pod
 			return nil, err
 		}
 	}
-	if !isNatGwActivePod(active) {
-		if err := c.transitionNatGwConntrack(active, "promote"); err != nil {
-			return nil, err
-		}
+	if err := c.transitionNatGwConntrack(active, "promote"); err != nil {
+		return nil, err
 	}
 	if len(addrs) != 0 {
 		if err = c.execNatGwRules(active, natGwEipAdd, addrs); err != nil {
@@ -386,14 +411,23 @@ func (c *Controller) releaseNatGwOwner(pod *corev1.Pod, addrs []string) error {
 // while the StatefulSet rolls out, and do not have an external cache to commit.
 func (c *Controller) transitionNatGwConntrack(pod *corev1.Pod, action string) error {
 	for _, container := range pod.Spec.Containers {
-		if container.Name != "conntrackd" || !slices.ContainsFunc(container.Env, func(e corev1.EnvVar) bool {
-			return e.Name == natGwConntrackHAModeEnv && e.Value == string(kubeovnv1.VpcNatGatewayHAModeActiveBackup)
-		}) {
+		if container.Name != "conntrackd" || !natGwPodUsesActiveBackupConntrack(pod) {
 			continue
 		}
-		_, stderr, err := util.ExecuteCommandInContainer(c.config.KubeClient, c.config.KubeRestConfig,
-			pod.Namespace, pod.Name, container.Name, "bash", "/kube-ovn/start-conntrackd.sh", action)
+		var stderr string
+		var err error
+		if c.execNatGwConntrack != nil {
+			err = c.execNatGwConntrack(pod, action)
+		} else {
+			_, stderr, err = util.ExecuteCommandInContainer(c.config.KubeClient, c.config.KubeRestConfig,
+				pod.Namespace, pod.Name, container.Name, "bash", "/kube-ovn/start-conntrackd.sh", action)
+		}
 		if err != nil {
+			if action == "demote" && natGwConntrackdUnavailable(pod) {
+				klog.Errorf("Failed to %s conntrack state on NAT gateway Pod %s/%s (%s), conntrackd is unavailable after EIP release: %v: %s",
+					action, pod.Namespace, pod.Name, pod.UID, err, stderr)
+				return nil
+			}
 			klog.Errorf("Failed to %s conntrack state on NAT gateway Pod %s/%s (%s): %v: %s", action, pod.Namespace, pod.Name, pod.UID, err, stderr)
 			return err
 		}
@@ -432,6 +466,14 @@ func (c *Controller) restoreNatGwActiveActive(gw *kubeovnv1.VpcNatGateway, pods 
 			continue
 		}
 		if natGwPodPendingInit(pod) {
+			continue
+		}
+		if natGwPodNeedsActiveActiveConntrackRollout(gw, pod) {
+			if isNatGwActivePod(pod) || controllerutil.ContainsFinalizer(pod, natGwOwnerFinalizer) {
+				if err := c.releaseNatGwOwner(pod, release); err != nil {
+					return err
+				}
+			}
 			continue
 		}
 		if len(addrs) != 0 {

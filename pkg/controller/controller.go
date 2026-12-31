@@ -164,6 +164,9 @@ type Controller struct {
 	// execNatGwRulesInPods). Tests substitute it to observe what a reconciler programs without a
 	// kubelet; nil uses execNatGwRules.
 	execRulesInPod func(pod *corev1.Pod, operation string, rules []string) error
+	// execNatGwConntrack runs one ActiveBackup conntrackd role transition. Tests substitute it
+	// because the command executes in a separate sidecar container.
+	execNatGwConntrack func(pod *corev1.Pod, action string) error
 
 	vpcEgressGatewayLister           kubeovnlister.VpcEgressGatewayLister
 	vpcEgressGatewaySynced           cache.InformerSynced

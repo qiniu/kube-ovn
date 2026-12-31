@@ -37,26 +37,55 @@ CONNTRACKD_CONF=${CONNTRACKD_CONF:-/etc/conntrackd/conntrackd.conf}
 
 # The controller runs role changes under the same lock as EIP handover. Keep the marker
 # inside the sidecar to make a retry after an EIP or Pod metadata failure idempotent.
-active_marker=/var/run/conntrackd-active
+CONNTRACKD_RUNTIME_DIR=${CONNTRACKD_RUNTIME_DIR:-/var/run}
+active_marker=$CONNTRACKD_RUNTIME_DIR/conntrackd-active
+transition_lock=$CONNTRACKD_RUNTIME_DIR/conntrackd-transition.lock
+mkdir -p "$CONNTRACKD_RUNTIME_DIR"
+if ! command -v flock >/dev/null 2>&1; then
+    >&2 echo "Error: flock is required to serialize conntrackd state transitions"
+    exit 1
+fi
+
+function with_conntrackd_lock() {
+    local lock_fd status=0
+    exec {lock_fd}>"$transition_lock" || return $?
+    if ! flock -x "$lock_fd"; then
+        exec {lock_fd}>&-
+        return 1
+    fi
+    "$@" || status=$?
+    flock -u "$lock_fd" || status=$?
+    exec {lock_fd}>&-
+    return "$status"
+}
+
+function promote_conntrackd() {
+    if [[ ! -e "$active_marker" ]]; then
+        # Cancel any pending standby purge before restoring peer state.
+        conntrackd -C "$CONNTRACKD_CONF" -f internal || return $?
+        conntrackd -C "$CONNTRACKD_CONF" -c ct || return $?
+        conntrackd -C "$CONNTRACKD_CONF" -f || return $?
+        conntrackd -C "$CONNTRACKD_CONF" -R ct || return $?
+        conntrackd -C "$CONNTRACKD_CONF" -B || return $?
+        touch "$active_marker" || return $?
+    fi
+}
+
+function demote_conntrackd() {
+    rm -f "$active_marker" || return $?
+    conntrackd -C "$CONNTRACKD_CONF" -f || return $?
+    conntrackd -C "$CONNTRACKD_CONF" -t || return $?
+    conntrackd -C "$CONNTRACKD_CONF" -n
+}
+
 if [[ $# -gt 0 ]]; then
     [[ ${CONNTRACK_HA_MODE:-} == ActiveBackup ]]
     case "$1" in
         promote)
-            if [[ ! -e "$active_marker" ]]; then
-                # Cancel any pending standby purge before restoring peer state.
-                conntrackd -C "$CONNTRACKD_CONF" -f internal
-                conntrackd -C "$CONNTRACKD_CONF" -c ct
-                conntrackd -C "$CONNTRACKD_CONF" -f
-                conntrackd -C "$CONNTRACKD_CONF" -R ct
-                conntrackd -C "$CONNTRACKD_CONF" -B
-                touch "$active_marker"
-            fi
+            with_conntrackd_lock promote_conntrackd
             ;;
         demote)
-            rm -f "$active_marker"
-            conntrackd -C "$CONNTRACKD_CONF" -f
-            conntrackd -C "$CONNTRACKD_CONF" -t
-            conntrackd -C "$CONNTRACKD_CONF" -n
+            with_conntrackd_lock demote_conntrackd
             ;;
         *) exit 2 ;;
     esac
@@ -221,16 +250,26 @@ function resync_loop() {
     local rounds=0
     while sleep "$RESYNC_INTERVAL"; do
         # A demoted Pod may still have kernel entries from its time as active. Rebuilding
-        # its cache would let it advertise those stale entries to a replacement Pod.
-        if [[ $disable_external_cache == on || -e "$active_marker" ]] &&
-            ! conntrackd -C "$CONNTRACKD_CONF" -R >/dev/null 2>&1; then
+        # its cache would let it advertise those stale entries to a replacement Pod. Check the
+        # marker and run -R under the same lock as role transitions.
+        if ! with_conntrackd_lock rebuild_internal_cache; then
             >&2 echo "WARNING: failed to rebuild the conntrackd internal cache from the kernel table"
         fi
         rounds=$((rounds + 1))
-        if [ "$rounds" -eq 2 ] && ! conntrackd -C "$CONNTRACKD_CONF" -n >/dev/null 2>&1; then
+        if [ "$rounds" -eq 2 ] && ! with_conntrackd_lock request_peer_resync; then
             >&2 echo "WARNING: failed to request a resync from the peers"
         fi
     done
+}
+
+function rebuild_internal_cache() {
+    if [[ $disable_external_cache == on || -e "$active_marker" ]]; then
+        conntrackd -C "$CONNTRACKD_CONF" -R >/dev/null 2>&1
+    fi
+}
+
+function request_peer_resync() {
+    conntrackd -C "$CONNTRACKD_CONF" -n >/dev/null 2>&1
 }
 
 conntrackd -C "$CONNTRACKD_CONF" &
