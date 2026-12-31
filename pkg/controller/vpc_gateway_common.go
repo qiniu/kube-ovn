@@ -11,6 +11,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	set "k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 
 	kubeovnv1lister "github.com/kubeovn/kube-ovn/pkg/client/listers/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
@@ -28,6 +29,7 @@ var (
 type gatewayBFDClient interface {
 	FindBFD(externalIDs map[string]string) ([]ovnnb.BFD, error)
 	CreateBFD(lrpName, dstIP string, minRx, minTx, detectMult int, externalIDs map[string]string) (*ovnnb.BFD, error)
+	UpdateBFD(bfd *ovnnb.BFD, fields ...any) error
 	DeleteBFD(uuid string) error
 }
 
@@ -186,29 +188,34 @@ func reconcileGatewayBFD(
 	bfdDstIPs := nextHops.Clone()
 	bfdMap = make(map[string]string, bfdDstIPs.Len())
 
+	// OVN receives at the Pod's transmit interval and transmits at the Pod's receive interval.
+	ovnMinRx, ovnMinTx, detectMult := int(minTX), int(minRX), int(multiplier)
+
 	// Process existing BFD sessions
 	for i := range bfdList {
 		bfd := &bfdList[i]
 		if bfdIP == "" || bfd.LogicalPort != lrpName || !bfdDstIPs.Has(bfd.DstIP) {
 			// Mark stale: either BFD disabled, wrong port, or nexthop no longer exists
 			staleBFDIDs.Insert(bfd.UUID)
+			continue
 		}
-		if bfdIP == "" || (bfd.LogicalPort == lrpName && bfdDstIPs.Has(bfd.DstIP)) {
-			// TODO: update min_rx, min_tx and multiplier if changed
-			if bfdIP != "" {
-				bfdIDs.Insert(bfd.UUID)
-				bfdMap[bfd.DstIP] = bfd.UUID
+		if !ptr.Equal(bfd.MinRx, &ovnMinRx) || !ptr.Equal(bfd.MinTx, &ovnMinTx) || !ptr.Equal(bfd.DetectMult, &detectMult) {
+			bfd.MinRx, bfd.MinTx, bfd.DetectMult = &ovnMinRx, &ovnMinTx, &detectMult
+			if err := ovnClient.UpdateBFD(bfd, &bfd.MinRx, &bfd.MinTx, &bfd.DetectMult); err != nil {
+				klog.Errorf("failed to update BFD %s on port %s for peer %s, external IDs %v, min_rx=%d min_tx=%d detect_mult=%d: %v",
+					bfd.UUID, lrpName, bfd.DstIP, externalIDs, ovnMinRx, ovnMinTx, detectMult, err)
+				return nil, nil, nil, err
 			}
-			bfdDstIPs.Delete(bfd.DstIP)
 		}
+		bfdIDs.Insert(bfd.UUID)
+		bfdMap[bfd.DstIP] = bfd.UUID
+		bfdDstIPs.Delete(bfd.DstIP)
 	}
 
 	// Create BFD sessions for new nexthops
 	if bfdIP != "" {
 		for _, dstIP := range bfdDstIPs.UnsortedList() {
-			// Note: minRX/minTX values are swapped intentionally - the BFD daemon in the pod
-			// uses opposite values (what we TX, the daemon RX, and vice versa)
-			bfd, err := ovnClient.CreateBFD(lrpName, dstIP, int(minTX), int(minRX), int(multiplier), externalIDs)
+			bfd, err := ovnClient.CreateBFD(lrpName, dstIP, ovnMinRx, ovnMinTx, detectMult, externalIDs)
 			if err != nil {
 				klog.Error(err)
 				return nil, nil, nil, err
