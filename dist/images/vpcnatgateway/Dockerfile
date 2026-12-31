@@ -12,6 +12,7 @@ RUN set -ex \
     iputils \
     tcpdump \
     netcat-openbsd \
+    util-linux \
     conntrack-tools
 
 WORKDIR /kube-ovn

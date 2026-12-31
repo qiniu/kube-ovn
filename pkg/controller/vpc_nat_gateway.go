@@ -1883,8 +1883,11 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 		sts.Spec.Template.Spec.Containers = append(sts.Spec.Template.Spec.Containers, bfdContainer)
 	}
 	if util.IsNatGwConntrackSyncEnabled(gw) {
-		sts.Spec.Template.Spec.Containers = append(sts.Spec.Template.Spec.Containers,
-			genNatGwConntrackdContainer(vpcNatImage, util.NatGwConntrackSyncGroup(gw), util.NatGwConntrackSyncPort(gw)))
+		container := genNatGwConntrackdContainer(vpcNatImage, util.NatGwConntrackSyncGroup(gw), util.NatGwConntrackSyncPort(gw))
+		if util.IsNatGwActiveBackup(gw) {
+			container.Env = append(container.Env, corev1.EnvVar{Name: natGwConntrackHAModeEnv, Value: string(kubeovnv1.VpcNatGatewayHAModeActiveBackup)})
+		}
+		sts.Spec.Template.Spec.Containers = append(sts.Spec.Template.Spec.Containers, container)
 	}
 
 	// Mount NAT gateway scripts from host path if configured.
@@ -2138,6 +2141,9 @@ func getNatGwNextHops(gw *kubeovnv1.VpcNatGateway, pods []*corev1.Pod) (map[stri
 	nextHops := make(map[string]string)
 	for _, pod := range pods {
 		if pod.Status.Phase != corev1.PodRunning || pod.DeletionTimestamp != nil {
+			continue
+		}
+		if natGwPodNeedsActiveActiveConntrackRollout(gw, pod) {
 			continue
 		}
 		ready := true

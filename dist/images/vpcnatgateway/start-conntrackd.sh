@@ -6,9 +6,8 @@ set -eo pipefail
 # Every replica of an HA gateway NATs the traffic of the same VPC, but each one keeps its own
 # conntrack table. A reply coming back through another replica than the one that NATed the request,
 # or a replica replacing a dead one, then has no entry to translate the packet with and drops it.
-# conntrackd multicasts the entries of this Pod to the other replicas and writes the entries it
-# receives straight into the kernel table (DisableExternalCache), so any replica can handle any
-# flow. A starting daemon asks its peers for a full dump (StartupResync), which is what a
+# conntrackd multicasts local entries. ActiveActive replicas inject peer entries into their kernel
+# immediately. ActiveBackup replicas keep peer entries in an external cache until promotion. A starting daemon asks its peers for a full dump (StartupResync), which is what a
 # replacement Pod relies on to get the table back.
 #
 # This container shares the network namespace, and therefore the conntrack table and the iptables
@@ -35,6 +34,68 @@ SYNC_PORT=${CONNTRACK_SYNC_PORT:-3780}
 # conntrackd -s, which the readiness probe runs, reads the default path, so the rendered
 # configuration has to land there. CONNTRACKD_CONF only exists so that tests can write elsewhere.
 CONNTRACKD_CONF=${CONNTRACKD_CONF:-/etc/conntrackd/conntrackd.conf}
+
+# The controller runs role changes under the same lock as EIP handover. Keep the marker
+# inside the sidecar to make a retry after an EIP or Pod metadata failure idempotent.
+CONNTRACKD_RUNTIME_DIR=${CONNTRACKD_RUNTIME_DIR:-/var/run}
+active_marker=$CONNTRACKD_RUNTIME_DIR/conntrackd-active
+transition_lock=$CONNTRACKD_RUNTIME_DIR/conntrackd-transition.lock
+mkdir -p "$CONNTRACKD_RUNTIME_DIR"
+if ! command -v flock >/dev/null 2>&1; then
+    >&2 echo "Error: flock is required to serialize conntrackd state transitions"
+    exit 1
+fi
+
+function with_conntrackd_lock() {
+    local lock_fd status=0
+    exec {lock_fd}>"$transition_lock" || return $?
+    if ! flock -x "$lock_fd"; then
+        exec {lock_fd}>&-
+        return 1
+    fi
+    "$@" || status=$?
+    flock -u "$lock_fd" || status=$?
+    exec {lock_fd}>&-
+    return "$status"
+}
+
+function promote_conntrackd() {
+    if [[ ! -e "$active_marker" ]]; then
+        # Cancel any pending standby purge before restoring peer state.
+        conntrackd -C "$CONNTRACKD_CONF" -f internal || return $?
+        conntrackd -C "$CONNTRACKD_CONF" -c ct || return $?
+        conntrackd -C "$CONNTRACKD_CONF" -f || return $?
+        conntrackd -C "$CONNTRACKD_CONF" -R ct || return $?
+        conntrackd -C "$CONNTRACKD_CONF" -B || return $?
+        touch "$active_marker" || return $?
+    fi
+}
+
+function demote_conntrackd() {
+    rm -f "$active_marker" || return $?
+    conntrackd -C "$CONNTRACKD_CONF" -f || return $?
+    conntrackd -C "$CONNTRACKD_CONF" -t || return $?
+    conntrackd -C "$CONNTRACKD_CONF" -n
+}
+
+if [[ $# -gt 0 ]]; then
+    [[ ${CONNTRACK_HA_MODE:-} == ActiveBackup ]]
+    case "$1" in
+        promote)
+            with_conntrackd_lock promote_conntrackd
+            ;;
+        demote)
+            with_conntrackd_lock demote_conntrackd
+            ;;
+        *) exit 2 ;;
+    esac
+    exit 0
+fi
+
+disable_external_cache=on
+if [[ ${CONNTRACK_HA_MODE:-} == ActiveBackup ]]; then
+    disable_external_cache=off
+fi
 
 if [ -z "$SYNC_GROUP" ]; then
     >&2 echo "Error: CONNTRACK_SYNC_GROUP is not set"
@@ -120,9 +181,8 @@ Sync {
     # FTFW resends the updates a peer has not acknowledged, so an entry is not lost when a
     # synchronization message is dropped on the gateway subnet.
     Mode FTFW {
-        # Commit the entries received from the peers to the kernel table immediately instead of
-        # holding them in the external cache until a failover: every replica is active.
-        DisableExternalCache on
+        # With a single elected owner, incoming events may only change the external cache.
+        DisableExternalCache $disable_external_cache
         # Ask the peers for their table at startup, so a replacement Pod recovers the flows.
         StartupResync on
     }
@@ -189,14 +249,27 @@ RESYNC_INTERVAL=${CONNTRACK_RESYNC_INTERVAL:-10}
 function resync_loop() {
     local rounds=0
     while sleep "$RESYNC_INTERVAL"; do
-        if ! conntrackd -C "$CONNTRACKD_CONF" -R >/dev/null 2>&1; then
+        # A demoted Pod may still have kernel entries from its time as active. Rebuilding
+        # its cache would let it advertise those stale entries to a replacement Pod. Check the
+        # marker and run -R under the same lock as role transitions.
+        if ! with_conntrackd_lock rebuild_internal_cache; then
             >&2 echo "WARNING: failed to rebuild the conntrackd internal cache from the kernel table"
         fi
         rounds=$((rounds + 1))
-        if [ "$rounds" -eq 2 ] && ! conntrackd -C "$CONNTRACKD_CONF" -n >/dev/null 2>&1; then
+        if [ "$rounds" -eq 2 ] && ! with_conntrackd_lock request_peer_resync; then
             >&2 echo "WARNING: failed to request a resync from the peers"
         fi
     done
+}
+
+function rebuild_internal_cache() {
+    if [[ $disable_external_cache == on || -e "$active_marker" ]]; then
+        conntrackd -C "$CONNTRACKD_CONF" -R >/dev/null 2>&1
+    fi
+}
+
+function request_peer_resync() {
+    conntrackd -C "$CONNTRACKD_CONF" -n >/dev/null 2>&1
 }
 
 conntrackd -C "$CONNTRACKD_CONF" &

@@ -49,6 +49,7 @@ import (
 // Roles of the replicas of an ActiveBackup gateway, see VpcNatGatewayActiveAnnotation.
 const (
 	natGwEipIntentAnnotation = "ovn.kubernetes.io/vpc_nat_gw_eip_intent"
+	natGwConntrackHAModeEnv  = "CONNTRACK_HA_MODE"
 	natGwRoleActive          = "true"
 	natGwRoleStandby         = "false"
 	natGwOwnerFinalizer      = "kubeovn.io/nat-gateway-eip-owner"
@@ -67,6 +68,33 @@ func natGwPodHasRole(pod *corev1.Pod) bool {
 
 func natGwPodHasActiveBackupState(pod *corev1.Pod) bool {
 	return controllerutil.ContainsFinalizer(pod, natGwOwnerFinalizer) || natGwPodHasRole(pod) || pod.Annotations[util.VpcNatGatewayHAModeAnnotation] == string(kubeovnv1.VpcNatGatewayHAModeActiveBackup)
+}
+
+func natGwPodUsesActiveBackupConntrack(pod *corev1.Pod) bool {
+	for _, container := range pod.Spec.Containers {
+		if container.Name != "conntrackd" {
+			continue
+		}
+		for _, env := range container.Env {
+			if env.Name == natGwConntrackHAModeEnv && env.Value == string(kubeovnv1.VpcNatGatewayHAModeActiveBackup) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func natGwPodNeedsActiveActiveConntrackRollout(gw *kubeovnv1.VpcNatGateway, pod *corev1.Pod) bool {
+	return util.IsNatGwConntrackSyncEnabled(gw) && !util.IsNatGwActiveBackup(gw) && natGwPodUsesActiveBackupConntrack(pod)
+}
+
+func natGwConntrackdUnavailable(pod *corev1.Pod) bool {
+	for _, status := range pod.Status.ContainerStatuses {
+		if status.Name == "conntrackd" {
+			return status.State.Waiting != nil || status.State.Terminated != nil
+		}
+	}
+	return false
 }
 
 // natGwBFDPaths maps each monitored address family to its reachable next hops.
@@ -341,6 +369,9 @@ func (c *Controller) reconcileNatGwActiveBackup(gw *kubeovnv1.VpcNatGateway, pod
 			return nil, err
 		}
 	}
+	if err := c.transitionNatGwConntrack(active, "promote"); err != nil {
+		return nil, err
+	}
 	if len(addrs) != 0 {
 		if err = c.execNatGwRules(active, natGwEipAdd, addrs); err != nil {
 			return nil, fmt.Errorf("failed to move eips of nat gw %s to pod %s: %w", gw.Name, active.Name, err)
@@ -368,7 +399,40 @@ func (c *Controller) releaseNatGwOwner(pod *corev1.Pod, addrs []string) error {
 			return fmt.Errorf("release EIPs from NAT gateway pod %s/%s (%s): %w", pod.Namespace, pod.Name, pod.UID, err)
 		}
 	}
+	if pod.DeletionTimestamp == nil && (isNatGwActivePod(pod) || controllerutil.ContainsFinalizer(pod, natGwOwnerFinalizer)) {
+		if err := c.transitionNatGwConntrack(pod, "demote"); err != nil {
+			return err
+		}
+	}
 	return c.setNatGwRole(pod, natGwRoleStandby)
+}
+
+// Check the running Pod's configuration: older replicas still inject peer state directly
+// while the StatefulSet rolls out, and do not have an external cache to commit.
+func (c *Controller) transitionNatGwConntrack(pod *corev1.Pod, action string) error {
+	for _, container := range pod.Spec.Containers {
+		if container.Name != "conntrackd" || !natGwPodUsesActiveBackupConntrack(pod) {
+			continue
+		}
+		var stderr string
+		var err error
+		if c.execNatGwConntrack != nil {
+			err = c.execNatGwConntrack(pod, action)
+		} else {
+			_, stderr, err = util.ExecuteCommandInContainer(c.config.KubeClient, c.config.KubeRestConfig,
+				pod.Namespace, pod.Name, container.Name, "bash", "/kube-ovn/start-conntrackd.sh", action)
+		}
+		if err != nil {
+			if action == "demote" && natGwConntrackdUnavailable(pod) {
+				klog.Errorf("Failed to %s conntrack state on NAT gateway Pod %s/%s (%s), conntrackd is unavailable after EIP release: %v: %s",
+					action, pod.Namespace, pod.Name, pod.UID, err, stderr)
+				return nil
+			}
+			klog.Errorf("Failed to %s conntrack state on NAT gateway Pod %s/%s (%s): %v: %s", action, pod.Namespace, pod.Name, pod.UID, err, stderr)
+			return err
+		}
+	}
+	return nil
 }
 
 func natGwSandboxStopped(pod *corev1.Pod) bool {
@@ -402,6 +466,14 @@ func (c *Controller) restoreNatGwActiveActive(gw *kubeovnv1.VpcNatGateway, pods 
 			continue
 		}
 		if natGwPodPendingInit(pod) {
+			continue
+		}
+		if natGwPodNeedsActiveActiveConntrackRollout(gw, pod) {
+			if isNatGwActivePod(pod) || controllerutil.ContainsFinalizer(pod, natGwOwnerFinalizer) {
+				if err := c.releaseNatGwOwner(pod, release); err != nil {
+					return err
+				}
+			}
 			continue
 		}
 		if len(addrs) != 0 {
