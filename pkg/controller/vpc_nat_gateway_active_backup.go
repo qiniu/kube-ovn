@@ -49,6 +49,7 @@ import (
 // Roles of the replicas of an ActiveBackup gateway, see VpcNatGatewayActiveAnnotation.
 const (
 	natGwEipIntentAnnotation = "ovn.kubernetes.io/vpc_nat_gw_eip_intent"
+	natGwConntrackHAModeEnv  = "CONNTRACK_HA_MODE"
 	natGwRoleActive          = "true"
 	natGwRoleStandby         = "false"
 	natGwOwnerFinalizer      = "kubeovn.io/nat-gateway-eip-owner"
@@ -341,6 +342,11 @@ func (c *Controller) reconcileNatGwActiveBackup(gw *kubeovnv1.VpcNatGateway, pod
 			return nil, err
 		}
 	}
+	if !isNatGwActivePod(active) {
+		if err := c.transitionNatGwConntrack(active, "promote"); err != nil {
+			return nil, err
+		}
+	}
 	if len(addrs) != 0 {
 		if err = c.execNatGwRules(active, natGwEipAdd, addrs); err != nil {
 			return nil, fmt.Errorf("failed to move eips of nat gw %s to pod %s: %w", gw.Name, active.Name, err)
@@ -368,7 +374,31 @@ func (c *Controller) releaseNatGwOwner(pod *corev1.Pod, addrs []string) error {
 			return fmt.Errorf("release EIPs from NAT gateway pod %s/%s (%s): %w", pod.Namespace, pod.Name, pod.UID, err)
 		}
 	}
+	if pod.DeletionTimestamp == nil && (isNatGwActivePod(pod) || controllerutil.ContainsFinalizer(pod, natGwOwnerFinalizer)) {
+		if err := c.transitionNatGwConntrack(pod, "demote"); err != nil {
+			return err
+		}
+	}
 	return c.setNatGwRole(pod, natGwRoleStandby)
+}
+
+// Check the running Pod's configuration: older replicas still inject peer state directly
+// while the StatefulSet rolls out, and do not have an external cache to commit.
+func (c *Controller) transitionNatGwConntrack(pod *corev1.Pod, action string) error {
+	for _, container := range pod.Spec.Containers {
+		if container.Name != "conntrackd" || !slices.ContainsFunc(container.Env, func(e corev1.EnvVar) bool {
+			return e.Name == natGwConntrackHAModeEnv && e.Value == string(kubeovnv1.VpcNatGatewayHAModeActiveBackup)
+		}) {
+			continue
+		}
+		_, stderr, err := util.ExecuteCommandInContainer(c.config.KubeClient, c.config.KubeRestConfig,
+			pod.Namespace, pod.Name, container.Name, "bash", "/kube-ovn/start-conntrackd.sh", action)
+		if err != nil {
+			klog.Errorf("Failed to %s conntrack state on NAT gateway Pod %s/%s (%s): %v: %s", action, pod.Namespace, pod.Name, pod.UID, err, stderr)
+			return err
+		}
+	}
+	return nil
 }
 
 func natGwSandboxStopped(pod *corev1.Pod) bool {
